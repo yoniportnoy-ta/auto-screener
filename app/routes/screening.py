@@ -371,6 +371,15 @@ class EmailBody(BaseModel):
     email: str = Field(min_length=3)
 
 
+@router.get("/process/rooms", dependencies=[Depends(_require_gateway)])
+def process_rooms(candidates: str = "") -> dict[str, Any]:
+    """Video rooms on candidates' interview steps, with the interviewers (for the studio-link map)."""
+    nums = [int(x) for x in candidates.split(",") if x.strip().isdigit()][:50]
+    if not nums:
+        raise HTTPException(status_code=400, detail="Pass candidates: numeric ids, comma separated (up to 50).")
+    return {"rooms": pa.rooms(nums)}
+
+
 @router.post("/process/email", dependencies=[Depends(_require_gateway)])
 def process_email(body: EmailBody) -> dict[str, Any]:
     """Set the email (the gateway has already checked it's personal) and record who did it."""

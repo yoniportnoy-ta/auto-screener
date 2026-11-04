@@ -502,3 +502,17 @@ def test_email_same_bad_or_side_effects():
         pa.update_email(63429397, "not-an-email", EmailApp())
     with pytest.raises(sa.ScreeningError, match="also changed: phone"):
         pa.update_email(63429397, "x@gmail.com", EmailApp(after_change={"phone": ""}))
+
+
+# ─── Rooms: the studio link on each interview step, with its interviewers ───
+def test_rooms_reads_virtual_room_and_interviewers():
+    steps = [{"id": 1, "name": "Video Interview", "time_scheduled": "2026-10-22T14:30:00Z",
+              "virtual_room": {"url": "https://riverside.fm/studio/podcasting-zH7ER?t=abc"},
+              "assigned_to": [{"email": "Louie@riverside.fm", "full_name": "Louie Libbert"}]},
+             {"id": 2, "name": "CV Screen", "virtual_room": None, "assigned_to": [{"email": "yoni@riverside.fm"}]}]
+    app = FakeApp(record=CAND, steps=steps)
+    res = pa.rooms([63470107], app=app)
+    assert res == [{"candidate": 63470107, "step": "Video Interview", "scheduled_at": "2026-10-22T14:30:00Z", "completed_at": None,
+                    "url": "https://riverside.fm/studio/podcasting-zH7ER?t=abc",
+                    "interviewers": [{"email": "louie@riverside.fm", "name": "Louie Libbert"}]}]
+    assert not app.writes()

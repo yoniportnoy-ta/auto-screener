@@ -600,6 +600,31 @@ EMAIL_RE = re.compile(r"[^@\s]+@[a-z0-9.-]+\.[a-z0-9-]+")
 KEEP_ON_EMAIL = ("first_name", "last_name", "mobile_phone", "phone", "linkedin_url", "custom_fields")
 
 
+def rooms(nums: list[int], app: ComeetAppClient | None = None) -> list[dict[str, Any]]:
+    """Each interview step with a video room (step.virtual_room.url, Comeet's "online room"), with the
+    step's interviewers: how the team's Riverside studio links are learned, one per interviewer."""
+    app = _app(app)
+    out = []
+    for num in nums[:50]:
+        try:
+            steps = _get(app, f"/api/v1/candidates/{int(num)}/steps") or []
+        except Exception as exc:  # noqa: BLE001
+            out.append({"candidate": int(num), "error": str(exc)[:120]})
+            continue
+        for s in steps:
+            if not isinstance(s, dict):
+                continue
+            url = str(((s.get("virtual_room") or {}).get("url")) or "").strip()
+            if not url:
+                continue
+            out.append({"candidate": int(num), "step": s.get("name"), "scheduled_at": s.get("time_scheduled") or s.get("scheduled_at"),
+                        "completed_at": s.get("time_completed"), "url": url,
+                        "interviewers": [{"email": str(a.get("email") or "").lower(), "name": a.get("full_name") or
+                                          " ".join(x for x in (a.get("first_name"), a.get("last_name")) if x)}
+                                         for a in (s.get("assigned_to") or []) if isinstance(a, dict) and a.get("email")]})
+    return out
+
+
 def update_email(num: int, email: str, app: ComeetAppClient | None = None) -> dict[str, Any]:
     """Set a lead's or candidate's email (Comeet keeps one), then check nothing else changed."""
     app = _app(app)
