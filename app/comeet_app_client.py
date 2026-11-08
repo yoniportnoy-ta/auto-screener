@@ -33,6 +33,8 @@ log = logging.getLogger(__name__)
 
 APP_BASE_URL = "https://app.comeet.co"
 SIGNIN_PATH = "/signin"
+_LOGIN_COOLDOWN: dict = {}          # session slot -> no sign-in attempts before this time
+_LOGIN_COOLDOWN_REASON: dict = {}
 LOGIN_PAGE_URL = f"{APP_BASE_URL}/"
 
 # Sessions are observed at ~3 days; refresh proactively at 2.5d to avoid edge cases.
@@ -166,7 +168,28 @@ class ComeetAppClient:
             self.login()
 
     def login(self) -> None:
-        """Run the full GET / → 2captcha → POST /signin flow."""
+        """Run the full GET / → 2captcha → POST /signin flow.
+
+        After a failed sign-in, further attempts wait out a cooldown instead of
+        hitting Comeet again: every failure counts toward Comeet's own lockout
+        ("Maximum tries exceeded", 2026-11-08), and each caller retrying on its
+        own turned one bad moment into a locked account."""
+        until = _LOGIN_COOLDOWN.get(self.session_slot)
+        if until and until > datetime.now(timezone.utc):
+            raise ComeetAppError(
+                f"Comeet sign-in is paused until {until.strftime('%H:%M')} UTC after a failed attempt "
+                f"({_LOGIN_COOLDOWN_REASON.get(self.session_slot, 'unknown')}); not retrying before then",
+                status=429)
+        try:
+            self._login()
+        except ComeetAppError as exc:
+            locked = exc.status == 429 or "Maximum tries" in str(exc)
+            _LOGIN_COOLDOWN[self.session_slot] = datetime.now(timezone.utc) + timedelta(minutes=45 if locked else 15)
+            _LOGIN_COOLDOWN_REASON[self.session_slot] = "Comeet locked sign-in: too many tries" if locked else str(exc)[:120]
+            raise
+        _LOGIN_COOLDOWN.pop(self.session_slot, None)
+
+    def _login(self) -> None:
         if not self.email or not self.password:
             raise ComeetAppError("COMEET_APP_EMAIL / COMEET_APP_PASSWORD not configured")
         if not self.captcha_api_key:
@@ -237,6 +260,14 @@ class ComeetAppClient:
                 status=resp.status_code,
                 body=body_preview,
             )
+
+        try:
+            payload = resp.json()
+        except Exception:  # noqa: BLE001
+            payload = {}
+        if isinstance(payload, dict) and payload.get("status") is False:
+            raise ComeetAppError(f"/signin refused: {payload.get('error') or 'sign in failed'}", status=401,
+                                 body=(resp.text or "")[:300])
 
         final_cookies = sess.cookies.get_dict()
         if "comeetsession" not in final_cookies:
