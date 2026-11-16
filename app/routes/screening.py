@@ -400,6 +400,13 @@ class FeedbackBody(BaseModel):
     replace: bool = False
 
 
+@router.get("/process/feedback", dependencies=[Depends(_require_gateway)])
+def process_feedback_read(candidate: str, step: str = "") -> dict[str, Any]:
+    """Submitted interview feedback on a candidate (read only)."""
+    num = _process_call(pa.numeric_id, candidate)
+    return _process_call(pa.read_feedback, num, step)
+
+
 @router.post("/process/feedback", dependencies=[Depends(_require_gateway)])
 def process_feedback(body: FeedbackBody) -> dict[str, Any]:
     """Interview feedback text into the recruiter's own draft; never submits, never decides."""

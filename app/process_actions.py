@@ -596,6 +596,75 @@ def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: 
             "feedback_url": f"https://app.comeet.co/app/interview/{iid}?view=evaluate"}
 
 
+def _text(h: Any) -> str:
+    """Comeet's feedback HTML as plain text, one paragraph or bullet per line."""
+    t = re.sub(r"(?i)<\s*(br|/p|/li|/div|/h\d)\s*/?>", "\n", str(h or ""))
+    t = re.sub(r"(?i)<li[^>]*>", "- ", t)
+    t = html.unescape(re.sub(r"<[^>]+>", "", t)).replace("\xa0", " ")
+    return "\n".join(line.strip() for line in t.splitlines() if line.strip())
+
+
+READ_FIELDS = {"pros": "pros", "concerns": "concerns", "further_review": "further_review", "notes": "notes",
+               "salary_expectations": "salary_expectations", "availability": "availability"}
+
+
+def read_feedback(num: int, step_name: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """Submitted interview feedback on a candidate's steps, read from Comeet's v1 API: per step the
+    interviewer, recommendation, decision, text and scorecard. Private notes and unsubmitted drafts'
+    text are never returned. Comeet's step object points at ONE interview, so on a step shared by
+    several interviewers the others' feedback can't be listed yet: they're named in not_visible."""
+    app = _app(app)
+    _require(num, "candidate", app)
+    want = (step_name or "").strip().lower()
+    steps = [s for s in (_get(app, f"/api/v1/candidates/{num}/steps") or []) if isinstance(s, dict)
+             and (not want or want in str(s.get("name") or "").lower())]
+    if want and not steps:
+        raise sa.ScreeningError(f"this candidate has no step named like \"{step_name}\"", status=400)
+    out = []
+    for s in steps:
+        people = [a for a in (s.get("assigned_to") or []) if isinstance(a, dict)]
+        submitted = [a for a in people if a.get("interview_submitted")]
+        iid = int((s.get("interview") or {}).get("id") or 0)
+        if not iid and not submitted:
+            continue
+        row: dict[str, Any] = {"step": s.get("name"), "type": STEP_TYPE_NAMES.get(s.get("step_type"), "other"),
+                               "interviewers": [_who(a) for a in people], "feedback": [], "not_visible": [], "drafts": []}
+        seen = ""
+        if iid:
+            d = _get(app, f"/api/v1/interviews/{iid}") or {}
+            who = d.get("interviewer") or {}
+            seen = str(who.get("email") or "").lower()
+            if d.get("is_completed"):
+                fb = {"interviewer": who.get("full_name") or _who(who), "submitted": _local(d.get("time_completed")),
+                      "recommendation": d.get("recommendation_label") or None,
+                      "decision": None if str(d.get("decision_candidate_status_label") or "").lower() in ("", "in progress")
+                      else d.get("decision_candidate_status_label"),
+                      "link": f"https://app.comeet.co/app/interview/{iid}"}
+                if d.get("disposition_reason"):
+                    fb["reason"] = (d["disposition_reason"] or {}).get("name") if isinstance(d["disposition_reason"], dict) else d["disposition_reason"]
+                for key, name in READ_FIELDS.items():
+                    v = _text(d.get(key))
+                    if v:
+                        fb[name] = v
+                scores = []
+                for r in d.get("interviewrank_set") or []:
+                    v = r.get("value")
+                    if isinstance(v, int) and v >= 0:
+                        scores.append({"name": r.get("name"), "value": v, "label": r.get(f"tip{v}") or None,
+                                       **({"note": _text(r.get("notes"))} if _text(r.get("notes")) else {})})
+                if scores:
+                    fb["scores"] = scores
+                row["feedback"].append(fb)
+            else:
+                row["drafts"].append(who.get("full_name") or _who(who))
+        row["not_visible"] = [_who(a) for a in submitted if str(a.get("email") or "").lower() != seen]
+        out.append(row)
+    missing = sum(len(r["not_visible"]) for r in out)
+    return {"numeric_id": num, "comeet_url": f"https://app.comeet.co/app/can/{num}", "steps": out,
+            **({"note": f"{missing} submitted feedback can't be read from here yet (a step shared by several "
+                        "interviewers shows only one of them): open the candidate in Comeet for those"} if missing else {})}
+
+
 EMAIL_RE = re.compile(r"[^@\s]+@[a-z0-9.-]+\.[a-z0-9-]+")
 KEEP_ON_EMAIL = ("first_name", "last_name", "mobile_phone", "phone", "linkedin_url", "custom_fields")
 
