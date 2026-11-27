@@ -81,6 +81,11 @@ def _summary(c: dict[str, Any]) -> dict[str, Any]:
         "applied": c.get("time_created") or "",
         "has_cv": bool(isinstance(resume, dict) and resume.get("url")),
         "current_step": ", ".join(str(s.get("name") or "") for s in (c.get("current_steps") or [])),
+        # Filled custom fields (e.g. a role's application questions: University, GPA) and tags,
+        # straight from the Recruiting API listing.
+        "custom_fields": {str(k): v for k, v in (c.get("custom_fields") or {}).items()
+                          if v not in (None, "", [], {})} if isinstance(c.get("custom_fields"), dict) else {},
+        "tags": [str(t.get("name")) for t in (c.get("tags") or []) if isinstance(t, dict) and t.get("name")],
     }
 
 
