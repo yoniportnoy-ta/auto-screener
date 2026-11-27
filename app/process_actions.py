@@ -176,6 +176,31 @@ def _field_value(v: Any) -> Any:
     return v
 
 
+_tag_names: dict[int, str] = {}
+
+
+def _tags(tags: Any, app: ComeetAppClient) -> list[str]:
+    """The candidate's tags by name. Items come as tag objects; a bare id is named from
+    /api/v1/persontags (the company's tag list, cached)."""
+    out = []
+    for t in tags or []:
+        if isinstance(t, dict):
+            inner = t.get("tag") if isinstance(t.get("tag"), dict) else {}
+            name = t.get("name") or inner.get("name")
+            tid = t.get("id")
+        else:
+            name, tid = None, t
+        if not name and str(tid or "").isdigit():
+            if int(tid) not in _tag_names:
+                for x in _get(app, "/api/v1/persontags") or []:
+                    if isinstance(x, dict) and x.get("id"):
+                        _tag_names[int(x["id"])] = x.get("name") or ""
+            name = _tag_names.get(int(tid))
+        if name:
+            out.append(name)
+    return out
+
+
 def _custom_fields(fields: Any) -> dict[str, Any]:
     """The candidate's custom fields from /api/v2/candidates: filled ones by name, plus the empty
     fields Comeet requires before a hire (so a recruiter can see what's still missing)."""
@@ -208,6 +233,7 @@ def process(num: int, app: ComeetAppClient | None = None, viewer_email: str = ""
         "position": {"id": req.get("id"), "name": req.get("name")}, "kind": "lead" if is_lead else "candidate",
         "status_code": c.get("status"), "source": (c.get("source") or {}).get("name"),
         **_custom_fields(c.get("custom_fields")),
+        "tags": _tags(c.get("tags"), app),
     }
     if is_lead:
         ld = c.get("lead_details") or {}
