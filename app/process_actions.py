@@ -166,6 +166,33 @@ def _step_view(s: dict[str, Any], tz: str = ISRAEL) -> dict[str, Any]:
             "scheduled": _local(s.get("time_scheduled"), tz)}
 
 
+def _field_value(v: Any) -> Any:
+    """A custom field's value as text: dropdowns can come back as an option object or a list."""
+    if isinstance(v, dict):
+        return v.get("name") or v.get("label") or v.get("value") or v.get("text")
+    if isinstance(v, list):
+        vals = [x for x in (_field_value(i) for i in v) if x not in (None, "")]
+        return ", ".join(str(x) for x in vals) or None
+    return v
+
+
+def _custom_fields(fields: Any) -> dict[str, Any]:
+    """The candidate's custom fields from /api/v2/candidates: filled ones by name, plus the empty
+    fields Comeet requires before a hire (so a recruiter can see what's still missing)."""
+    filled: dict[str, Any] = {}
+    missing: list[str] = []
+    for f in fields or []:
+        if not isinstance(f, dict) or not f.get("name"):
+            continue
+        v = _field_value(f.get("value"))
+        if v in (None, "") or (isinstance(v, str) and not v.strip()):
+            if f.get("is_required_for_hire"):
+                missing.append(f["name"])
+        else:
+            filled[f["name"]] = v
+    return {"custom_fields": filled, "missing_for_hire": missing}
+
+
 def process(num: int, app: ComeetAppClient | None = None, viewer_email: str = "") -> dict[str, Any]:
     """Who this is, lead or candidate, which position, and where they are (times in the viewer's zone)."""
     app = _app(app)
@@ -180,6 +207,7 @@ def process(num: int, app: ComeetAppClient | None = None, viewer_email: str = ""
         "linkedin_url": c.get("linkedin_url") or "", "comeet_url": f"https://app.comeet.co/app/can/{num}",
         "position": {"id": req.get("id"), "name": req.get("name")}, "kind": "lead" if is_lead else "candidate",
         "status_code": c.get("status"), "source": (c.get("source") or {}).get("name"),
+        **_custom_fields(c.get("custom_fields")),
     }
     if is_lead:
         ld = c.get("lead_details") or {}
