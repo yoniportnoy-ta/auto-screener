@@ -768,3 +768,74 @@ def update_email(num: int, email: str, app: ComeetAppClient | None = None) -> di
         raise sa.ScreeningError("Comeet didn't save the email cleanly" + (f" (also changed: {', '.join(moved)})" if moved else ""), status=502)
     return {"email": email, "previous": old, "changed": True}
 
+
+
+# ─── Files (CV and every other file on the candidate; read only) ────────────
+FILE_TEXT_LIMIT = 25_000
+FILE_SIZE_LIMIT = 15 * 1024 * 1024
+
+
+def _file_text(content: bytes, mime: str, name: str) -> tuple[str, str]:
+    """Readable text and a status: ok / no_text / too_large / unsupported."""
+    from .scan import _extract_doc_binary_text, _extract_docx_text, _extract_rtf_text
+
+    if len(content) > FILE_SIZE_LIMIT:
+        return "", "too_large"
+    low = (name or "").lower()
+    text = None
+    if "pdf" in mime or low.endswith(".pdf") or content.startswith(b"%PDF"):
+        text = sa._pdf_text(content)
+    elif "wordprocessingml" in mime or low.endswith(".docx") or content.startswith(b"PK\x03\x04"):
+        text = _extract_docx_text(content)
+    elif "msword" in mime or low.endswith(".doc"):
+        text = _extract_doc_binary_text(content)
+    elif "rtf" in mime or low.endswith(".rtf") or content.startswith(b"{\\rtf"):
+        text = _extract_rtf_text(content)
+    elif mime.startswith("text/") or low.endswith((".txt", ".md", ".csv")):
+        text = content.decode("utf-8", "replace")
+    else:
+        return "", "unsupported"
+    text = re.sub(r"[ \t]+", " ", text or "")
+    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    return (text[:FILE_TEXT_LIMIT], "ok") if text else ("", "no_text")
+
+
+def read_files(num: int, file: str = "", with_text: bool = True,
+               app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """The candidate's CV and every other file on their profile, with the text of each.
+
+    `file` picks one: "cv", a file id, or part of a file name."""
+    app = _app(app)
+    items: list[dict[str, Any]] = [{"id": "cv", "name": "CV", "kind": "cv", "_path": f"/api/v1/candidates/{num}/resume"}]
+    for f in (_get(app, f"/api/v1/candidates/{num}/files") or []):
+        if isinstance(f, dict) and f.get("url"):
+            items.append({"id": str(f.get("id")), "name": f.get("original_name") or f.get("file_name") or "",
+                          "kind": "file", "flagged_malicious": bool(f.get("is_malicious")), "_path": f["url"]})
+    if file:
+        want = file.strip().lower()
+        pick = [i for i in items if i["id"] == want] or [i for i in items if want and want in i["name"].lower()]
+        if not pick:
+            raise sa.ScreeningError(f"no file '{file}' on this candidate; files: "
+                                    + ", ".join(f"{i['name']} ({i['id']})" for i in items), status=404)
+        items = pick[:1]
+    out = []
+    for i in items:
+        row = {k: v for k, v in i.items() if not k.startswith("_")}
+        if i.get("flagged_malicious"):
+            row["status"] = "flagged_malicious"
+        elif with_text or file:
+            try:
+                status, content, mime = app.download(i["_path"])
+            except Exception as exc:  # noqa: BLE001
+                log.info("files: download failed on %s %s: %s", num, i["id"], exc)
+                status, content, mime = 0, b"", ""
+            if status == 404 and i["kind"] == "cv":
+                continue  # no CV on file
+            if status != 200 or not content:
+                row["status"] = "download_failed"
+            else:
+                row["type"] = mime.split(";")[0]
+                row["size_kb"] = round(len(content) / 1024)
+                row["text"], row["status"] = _file_text(content, mime, i["name"])
+        out.append(row)
+    return {"numeric_id": num, "comeet_url": f"https://app.comeet.co/app/can/{num}", "files": out}

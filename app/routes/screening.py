@@ -412,6 +412,13 @@ def process_feedback_read(candidate: str, step: str = "") -> dict[str, Any]:
     return _process_call(pa.read_feedback, num, step)
 
 
+@router.get("/process/files", dependencies=[Depends(_require_gateway)])
+def process_files(candidate: str, file: str = "", text: bool = True) -> dict[str, Any]:
+    """The candidate's CV and every other file on their profile, with each file's text (read only)."""
+    num = _process_call(pa.numeric_id, candidate)
+    return _process_call(pa.read_files, num, file, text)
+
+
 @router.post("/process/feedback", dependencies=[Depends(_require_gateway)])
 def process_feedback(body: FeedbackBody) -> dict[str, Any]:
     """Interview feedback text into the recruiter's own draft; never submits, never decides."""

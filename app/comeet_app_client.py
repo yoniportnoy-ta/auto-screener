@@ -360,6 +360,29 @@ class ComeetAppClient:
         except Exception:
             return resp.status_code, resp.text
 
+    def download(self, path_or_url: str, timeout: int = 60, _retried: bool = False) -> tuple[int, bytes, str]:
+        """A file from the recruiter app (a path or an app.comeet.co link): (status, bytes, content type).
+
+        Follows the redirect to storage. Never logs the address it lands on (a signed link)."""
+        from curl_cffi import requests as curl_requests
+
+        self._ensure_session()
+        url = path_or_url if path_or_url.startswith("http") else f"{APP_BASE_URL}{path_or_url}"
+        if not url.startswith(APP_BASE_URL + "/"):
+            raise ComeetAppError("download: only app.comeet.co files")
+        sess = curl_requests.Session()
+        for k, v in self._cookies.items():
+            sess.cookies.set(k, v, domain=".comeet.co")
+        headers = {"accept": "*/*", "referer": f"{APP_BASE_URL}/app/", "x-csrftoken": self._csrf_token}
+        try:
+            resp = sess.get(url, headers=headers, impersonate=self.impersonate, timeout=timeout, allow_redirects=True)
+        except Exception as exc:
+            raise ComeetAppError(f"download network error: {exc}") from exc
+        if resp.status_code in (401, 403) and not _retried:
+            self.drop_session()
+            return self.download(path_or_url, timeout=timeout, _retried=True)
+        return resp.status_code, resp.content or b"", (resp.headers.get("content-type") or "").lower()
+
     # -- candidate / person resolution -------------------------------------
     def get_candidate(self, candidate_uid_or_id: str | int) -> dict[str, Any]:
         """GET /api/v1/candidates/{uid}. Accepts either alphanumeric UID or numeric ID."""
