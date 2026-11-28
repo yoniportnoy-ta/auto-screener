@@ -113,6 +113,90 @@ def queue(position_uid: str, limit: int = 50) -> dict[str, Any]:
     return {"position_uid": pos, "waiting": len(waiting), "candidates": [_summary(c) for c in waiting[:limit]]}
 
 
+CV_SEARCH_MAX = 600  # CVs read per cv_contains search (cached after the first read)
+
+
+@router.get("/position-candidates", dependencies=[Depends(_require_gateway)])
+def position_candidates(position_uid: str, status: str = "", field: str = "", value: str = "", tag: str = "",
+                        q: str = "", cv_contains: str = "", limit: int = 200, offset: int = 0) -> dict[str, Any]:
+    """Every candidate on a position, any status (rejected too), with custom fields and tags.
+
+    Filters (all optional, case-insensitive): status (In progress / Rejected / Hired / Withdrawn),
+    field + value (custom field contains value; value alone searches every field), tag (contains),
+    q (name contains), cv_contains (words in the CV text, "|" between alternatives; applied last, to
+    at most CV_SEARCH_MAX candidates, each match with a snippet). Also returns each custom field's
+    values with counts, to see what to filter on."""
+    pos = position_uid.strip()
+    if not pos:
+        raise HTTPException(400, "position_uid is required")
+    rows = _position_candidates(pos)
+    low = lambda x: str(x or "").strip().lower()  # noqa: E731
+
+    def keep(c: dict[str, Any]) -> bool:
+        if status and low(c.get("status")) != low(status):
+            return False
+        cf = c.get("custom_fields") if isinstance(c.get("custom_fields"), dict) else {}
+        if value:
+            if field:
+                hit = [v for k, v in cf.items() if low(k) == low(field)]
+            else:
+                hit = list(cf.values())
+            if not any(low(value) in low(v) for v in hit):
+                return False
+        elif field and not any(low(k) == low(field) and v not in (None, "", [], {}) for k, v in cf.items()):
+            return False
+        if tag and not any(low(tag) in low(t.get("name")) for t in (c.get("tags") or []) if isinstance(t, dict)):
+            return False
+        if q and low(q) not in low(candidate_full_name(c)):
+            return False
+        return True
+
+    hits = sorted((c for c in rows if keep(c)), key=lambda c: str(c.get("time_created") or ""), reverse=True)
+    cv_note: dict[str, Any] = {}
+    snippets: dict[str, str] = {}
+    if cv_contains.strip():
+        import re as _re
+        from concurrent.futures import ThreadPoolExecutor
+
+        alts = [a.strip() for a in cv_contains.split("|") if a.strip()]
+        rx = _re.compile("|".join(_re.escape(a) for a in alts), _re.I)
+        pool = hits[:CV_SEARCH_MAX]
+
+        def look(c: dict[str, Any]) -> tuple[str, str, str]:
+            resume = c.get("resume") or {}
+            url = resume.get("url") if isinstance(resume, dict) else None
+            if not url:
+                return str(c["uid"]), "none", ""
+            text, st = sa.cached_cv_text(str(c["uid"]), url)
+            m = rx.search(text or "")
+            return str(c["uid"]), st, (" ".join(text[max(0, m.start() - 80):m.end() + 80].split()) if m else "")
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            found = list(ex.map(look, pool))
+        snippets = {u: snip for u, _, snip in found if snip}
+        cv_note = {"cv_searched": len(pool), "cv_not_searched": max(0, len(hits) - len(pool)),
+                   "cv_unreadable_or_missing": sum(1 for _, st, _ in found if st != "ok")}
+        hits = [c for c in pool if str(c["uid"]) in snippets]
+    values: dict[str, dict[str, int]] = {}
+    for c in hits:
+        for k, v in (c.get("custom_fields") or {}).items() if isinstance(c.get("custom_fields"), dict) else []:
+            if v in (None, "", [], {}) or str(k).startswith("utm_"):
+                continue
+            values.setdefault(str(k), {})
+            values[str(k)][str(v)] = values[str(k)].get(str(v), 0) + 1
+    field_values = {k: dict(sorted(v.items(), key=lambda kv: -kv[1])[:40]) for k, v in values.items()
+                    if len(v) <= 60 or k.lower() in ("university", "degree", "country")}
+    limit, offset = max(1, min(limit, 500)), max(0, offset)
+    statuses: dict[str, int] = {}
+    for c in rows:
+        statuses[str(c.get("status") or "unknown")] = statuses.get(str(c.get("status") or "unknown"), 0) + 1
+    return {"position_uid": pos, "on_position": len(rows), "by_status": statuses, "matched": len(hits), **cv_note,
+            "offset": offset, "returned": len(hits[offset:offset + limit]), "field_values": field_values,
+            "candidates": [{**_summary(c), "status": c.get("status") or "",
+                            **({"cv_match": snippets[str(c["uid"])]} if str(c["uid"]) in snippets else {})}
+                           for c in hits[offset:offset + limit]]}
+
+
 @router.get("/my-positions", dependencies=[Depends(_require_gateway)])
 def my_positions(email: str = "", all: bool = False) -> dict[str, Any]:
     """Open positions with how many CVs wait at CV screen on each.
