@@ -839,3 +839,21 @@ def read_files(num: int, file: str = "", with_text: bool = True,
                 row["text"], row["status"] = _file_text(content, mime, i["name"])
         out.append(row)
     return {"numeric_id": num, "comeet_url": f"https://app.comeet.co/app/can/{num}", "files": out}
+
+
+# ─── A position's job description from the recruiter app (works for closed and unpublished ones) ──
+def _md(h: Any) -> str:
+    """Comeet editor HTML as light markdown: **bold** kept, bullets as "- ", one paragraph per line."""
+    t = re.sub(r"(?i)<\s*(strong|b)(\s[^>]*)?>", "**", str(h or ""))
+    t = re.sub(r"(?i)<\s*/\s*(strong|b)\s*>", "**", t)
+    t = t.replace("****", "")
+    return _text(t).replace("** **", " ")
+
+
+def requisition_text(req_id: int, app: ComeetAppClient | None = None) -> dict[str, Any]:
+    r = _get(_app(app), f"/api/v1/requisitions/{int(req_id)}") or {}
+    if not isinstance(r, dict) or not r.get("id"):
+        raise sa.ScreeningError("no such position in Comeet", status=404)
+    return {"req_id": r["id"], "name": r.get("name") or "", "public_name": r.get("public_name") or "",
+            "description": _md(r.get("description")), "requirements": _md(r.get("requirements")),
+            "last_published": r.get("time_last_published") or ""}

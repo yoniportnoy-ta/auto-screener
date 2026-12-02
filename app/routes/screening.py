@@ -496,6 +496,12 @@ def process_feedback_read(candidate: str, step: str = "") -> dict[str, Any]:
     return _process_call(pa.read_feedback, num, step)
 
 
+@router.get("/position-text", dependencies=[Depends(_require_gateway)])
+def position_text(req_id: int) -> dict[str, Any]:
+    """A position's description and requirements from the recruiter app, closed or unpublished ones too."""
+    return _process_call(pa.requisition_text, req_id)
+
+
 @router.get("/process/files", dependencies=[Depends(_require_gateway)])
 def process_files(candidate: str, file: str = "", text: bool = True) -> dict[str, Any]:
     """The candidate's CV and every other file on their profile, with each file's text (read only)."""
