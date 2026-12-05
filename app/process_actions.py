@@ -904,6 +904,11 @@ def _interview_step(steps: list[dict[str, Any]], step_name: str) -> dict[str, An
     return open_iv[0]
 
 
+def settings_scheduler_email() -> str:
+    from .config import settings
+    return settings.comeet_scheduler_email or ""
+
+
 def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", template: str = "", send: bool = False,
                       app: ComeetAppClient | None = None) -> dict[str, Any]:
     """Preview (send=False) or send Comeet's self-scheduling invite for one interview step. The
@@ -959,12 +964,6 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
                           "note": "Comeet fills in the [bracketed] fields and the link when it sends"}
         out["sent"] = False
         return out
-    import os
-    if os.environ.get("SCHEDULING_SEND_ENABLED", "").lower() not in ("1", "true", "yes") and app is sa.app_client():
-        # Sent by the bot, Comeet signs it "Yoni Admin (Bot)" and the candidate's link opens as expired
-        # (the bot has no Google calendar). Off until it can go out from a Google-connected account.
-        raise sa.ScreeningError("sending self-scheduling invites from RiverTalent is turned off for now: send it from "
-                                "the candidate's page in Comeet (the preview shows what to send)", status=409)
     if not email:
         raise sa.ScreeningError("the candidate has no email in Comeet, so the invite can't be sent", status=400)
     if not position_open:
@@ -972,6 +971,19 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     if not assignees:
         raise sa.ScreeningError("nobody is assigned to this step, so there are no times to offer", status=400)
     who = comeet_user(recruiter_email, app)
+    # Invites go out from the candidate-facing account (tlv-interviews, "Riverside Talent Team"): Comeet
+    # puts the sending account's own name on the email, and the internal bot keeps its own name.
+    sender = sa.scheduler_client() if app is sa.app_client() else app
+    if sender is None:
+        raise sa.ScreeningError("the candidate-facing Comeet account isn't set up, so invites can't be sent", status=503)
+    users = {int(u["id"]): u for u in (_get(app, "/api/v1/users") or []) if isinstance(u, dict) and u.get("id")}
+    me_email = str(getattr(sender, "email", "") or settings_scheduler_email()).strip().lower()
+    bot = next((u for u in users.values() if str(u.get("email") or "").strip().lower() == me_email), {})
+    full = lambda u: (u.get("full_name") or f"{u.get('first_name') or ''} {u.get('last_name') or ''}").strip()  # noqa: E731
+    if not bot or re.search(r"(?i)\b(bot|admin)\b", full(bot)):
+        raise sa.ScreeningError(f"the account invites are sent from is still named \"{full(bot) or me_email}\" in Comeet, "
+                                "and candidates would see that name: rename it (e.g. Riverside Talent Team) first", status=409)
+    app = sender
     sid = int(step["id"])
     app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}",
                  json_body={**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD})
@@ -989,26 +1001,17 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         raise sa.ScreeningError("the email Comeet prepared has no scheduling link, so it wasn't sent", status=502)
     if not any(str(t.get("email") or "").lower() == email.lower() for t in draft.get("to") or [] if isinstance(t, dict)):
         raise sa.ScreeningError("Comeet addressed the email to someone other than the candidate, so it wasn't sent", status=502)
-    # Comeet fills the sender fields ([Sender Full Name], [Sender Title], [Sender Email]) from whoever
-    # prepares the draft, which is the bot: put the recruiter in its place, and never send a bot signature.
-    users = {int(u["id"]): u for u in (_get(app, "/api/v1/users") or []) if isinstance(u, dict) and u.get("id")}
-    bot, rec = users.get(sa.bot_user_id(app)) or {}, users.get(who["id"]) or {}
-    full = lambda u: (u.get("full_name") or f"{u.get('first_name') or ''} {u.get('last_name') or ''}").strip()  # noqa: E731
-    pairs = [(full(bot), full(rec)), (str(bot.get("email") or ""), str(rec.get("email") or recruiter_email)),
-             (str(bot.get("job_title") or ""), str(rec.get("job_title") or ""))]
-    if (bot.get("first_name") or "") and bot.get("first_name") != rec.get("first_name") \
-            and str(bot.get("first_name")).lower() not in str(c.get("full_name") or "").lower():
-        pairs.append((str(bot["first_name"]), str(rec.get("first_name") or "")))
+    # Comeet fills [Sender Full Name] / [Sender Email] from the sending account: put the recruiter there.
+    rec = users.get(who["id"]) or {}
+    pairs = [(full(bot), full(rec)), (str(bot.get("email") or ""), str(rec.get("email") or recruiter_email))]
     for field in ("subject", "body"):
         txt = str(draft.get(field) or "")
         for old_v, new_v in pairs:
             if old_v:
                 txt = re.sub(r"(?<![\w@.])" + re.escape(old_v) + r"(?![\w@])", new_v, txt)
         draft[field] = txt
-    leftover = [v for v in (str(bot.get("last_name") or ""), str(bot.get("email") or ""), full(bot)) if v and len(v) > 3
-                and v.lower() in (str(draft.get("subject")) + str(draft.get("body"))).lower()]
-    if leftover:
-        raise sa.ScreeningError("the email Comeet prepared is signed by the bot account, so it wasn't sent", status=502)
+    if str(bot.get("email") or "x@x").lower() in (str(draft.get("subject")) + str(draft.get("body"))).lower():
+        raise sa.ScreeningError("the email Comeet prepared still carries the sending account's address, so it wasn't sent", status=502)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     msg = {**draft, "send": True, "id": None, "context_id": None, "type_id": f"undefined_{ctx}", "files": [],
            "date": {"start_date": now, "end_date": now}, "participant_users": [], "removed_participant_users": [],
