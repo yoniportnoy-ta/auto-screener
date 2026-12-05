@@ -331,6 +331,7 @@ class ComeetAppClient:
         except Exception as exc:
             raise ComeetAppError(f"{method} {path} network error: {exc}") from exc
 
+        self.last_headers = {k.lower(): v for k, v in (resp.headers or {}).items()}
         log.info(
             "comeet-app %s %s -> %d (body_len=%d)",
             method.upper(), path, resp.status_code, len(resp.text or ""),

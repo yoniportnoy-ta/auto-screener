@@ -38,6 +38,7 @@ Email (Yoni's "add email" recording, 2026-10-28): PATCH /api/v1/candidates/{num}
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -857,3 +858,130 @@ def requisition_text(req_id: int, app: ComeetAppClient | None = None) -> dict[st
     return {"req_id": r["id"], "name": r.get("name") or "", "public_name": r.get("public_name") or "",
             "description": _md(r.get("description")), "requirements": _md(r.get("requirements")),
             "last_published": r.get("time_last_published") or ""}
+
+
+# ─── Self-scheduling invite (the candidate picks a time from the interviewers' free slots) ──
+SELF_SCHEDULE_EVENT = 36   # Comeet's "self-scheduling invite" mail event
+SELF_SCHEDULE_METHOD = 3   # the step's scheduling method: candidate self-schedules
+
+
+def scheduling_templates(app: ComeetAppClient | None = None) -> list[dict[str, Any]]:
+    """Mail templates that carry Comeet's self-scheduling link."""
+    out = []
+    for t in _get(_app(app), "/api/v1/msgtemplates?extended=true") or []:
+        if not isinstance(t, dict) or not t.get("is_publish", True) or t.get("is_enabled") is False:
+            continue
+        if t.get("event") == SELF_SCHEDULE_EVENT or t.get("has_auto_scheduling_link"):
+            out.append({"id": int(t["id"]), "name": t.get("name") or "", "subject": t.get("subject") or "",
+                        "default": t.get("event") == SELF_SCHEDULE_EVENT})
+    return sorted(out, key=lambda t: (not t["default"], t["name"].lower()))
+
+
+def _pick_template(templates: list[dict[str, Any]], want: str) -> dict[str, Any] | None:
+    want = (want or "").strip().lower()
+    if not want:
+        return next((t for t in templates if t["default"]), templates[0] if templates else None)
+    return (next((t for t in templates if str(t["id"]) == want), None)
+            or next((t for t in templates if t["name"].lower() == want), None)
+            or next((t for t in templates if want in t["name"].lower() or want in t["subject"].lower()), None))
+
+
+def _interview_step(steps: list[dict[str, Any]], step_name: str) -> dict[str, Any]:
+    want = (step_name or "").strip().lower()
+    open_iv = [s for s in steps if not s.get("is_completed") and s.get("step_type") == 2]
+    if want:
+        step = (next((s for s in steps if str(s.get("name") or "").strip().lower() == want), None)
+                or next((s for s in steps if want in str(s.get("name") or "").lower()), None))
+        if step is None:
+            raise sa.ScreeningError(f"no step \"{step_name}\" (steps: {', '.join(str(s.get('name')) for s in steps)})", status=400)
+        if step.get("step_type") != 2:
+            raise sa.ScreeningError(f"\"{step.get('name')}\" isn't an interview step", status=400)
+        if step.get("is_completed"):
+            raise sa.ScreeningError(f"\"{step.get('name')}\" is already done", status=400)
+        return step
+    if not open_iv:
+        raise sa.ScreeningError("this candidate has no interview step ahead")
+    return open_iv[0]
+
+
+def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", template: str = "", send: bool = False,
+                      app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """Preview (send=False) or send Comeet's self-scheduling invite for one interview step. The
+    candidate gets an email with a link to pick a time from the step's interviewers' free slots;
+    Comeet books it and sends the interview invite. Sending is an email to the candidate."""
+    app = _app(app)
+    c = _require(num, "candidate", app)
+    steps = [s for s in (_get(app, f"/api/v1/candidates/{num}/steps") or []) if isinstance(s, dict) and s.get("id")]
+    step = _interview_step(steps, step_name)
+    templates = scheduling_templates(app)
+    tpl = _pick_template(templates, template)
+    if tpl is None and (template or "").strip().isdigit():
+        # A recruiter's personal template isn't in the bot's list; fetch it by id.
+        try:
+            t = _get(app, f"/api/v1/msgtemplates/{int(template)}?with_position_counts=false") or {}
+        except sa.ComeetAppError:
+            t = {}
+        if isinstance(t, dict) and t.get("id") and (t.get("event") == SELF_SCHEDULE_EVENT or t.get("has_auto_scheduling_link")):
+            tpl = {"id": int(t["id"]), "name": t.get("name") or "", "subject": t.get("subject") or "",
+                   "default": t.get("event") == SELF_SCHEDULE_EVENT}
+    if tpl is None:
+        raise sa.ScreeningError(f"no self-scheduling template \"{template}\" (a personal template is visible only to its owner, so RiverTalent can't use it: make it shared in Comeet first); shared templates: "
+                                + ", ".join(f"{t['name']} ({t['id']})" for t in templates), status=400)
+    email = str(c.get("email") or "").strip()
+    warnings = []
+    if not email:
+        warnings.append("the candidate has no email in Comeet: add one first (comeet_set_email), the invite goes by email")
+    if step.get("time_scheduled"):
+        warnings.append(f"this step is already scheduled for {_local(step.get('time_scheduled'))} (Israel time)")
+    if step.get("candidate_scheduling_status"):
+        warnings.append("a self-scheduling invite was already sent on this step; sending again replaces the link")
+    assignees = [_who(a) for a in (step.get("assigned_to") or []) if isinstance(a, dict)]
+    if not assignees:
+        warnings.append("nobody is assigned to this step, so the candidate would see no free times")
+    room = (step.get("virtual_room") or {}).get("url") if isinstance(step.get("virtual_room"), dict) else None
+    out: dict[str, Any] = {
+        "numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
+        "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
+        "interviewers": assignees, "duration_minutes": step.get("duration_minutes"), "video_room": room,
+        "template": tpl, "other_templates": [t for t in templates if t["id"] != tpl["id"]], "warnings": warnings,
+        "comeet_url": f"https://app.comeet.co/app/can/{num}"}
+    if not send:
+        t = _get(app, f"/api/v1/msgtemplates/{tpl['id']}?with_position_counts=false") or {}
+        var = lambda h: re.sub(r'<input[^>]*value="([^"]*)"[^>]*>', r"[\1]", str(h or ""))  # noqa: E731
+        body = re.sub(r'<img[^>]*>', "[image]\n", var(t.get("body")))
+        body = re.sub(r'<span[^>]*class="scheduling_link"[^>]*>(.*?)</span>', r"[link: \1]", body, flags=re.S)
+        out["preview"] = {"subject": _text(var(t.get("subject"))) or tpl["subject"], "text": _text(body)[:3000],
+                          "note": "Comeet fills in the [bracketed] fields and the link when it sends"}
+        out["sent"] = False
+        return out
+    if not email:
+        raise sa.ScreeningError("the candidate has no email in Comeet, so the invite can't be sent", status=400)
+    if not assignees:
+        raise sa.ScreeningError("nobody is assigned to this step, so there are no times to offer", status=400)
+    who = comeet_user(recruiter_email, app)
+    sid = int(step["id"])
+    app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}",
+                 json_body={**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD})
+    try:
+        ctx = int(json.loads(getattr(app, "last_headers", {}).get("mail-action") or "{}").get("context"))
+    except (ValueError, TypeError):
+        raise sa.ScreeningError("Comeet didn't open the self-scheduling email for this step", status=502)
+    if tpl["default"]:
+        drafts = _get(app, f"/api/v1/sendmessages/{ctx}?fake_send=true")
+    else:
+        drafts = _get(app, f"/api/v1/candidates/{num}/sendmessages?context_id={ctx}&fake_send=true&for_role=1"
+                           f"&template_id={tpl['id']}")
+    draft = (drafts[0] if isinstance(drafts, list) and drafts else drafts) or {}
+    if not isinstance(draft, dict) or "scheduling_link" not in str(draft.get("body") or ""):
+        raise sa.ScreeningError("the email Comeet prepared has no scheduling link, so it wasn't sent", status=502)
+    if not any(str(t.get("email") or "").lower() == email.lower() for t in draft.get("to") or [] if isinstance(t, dict)):
+        raise sa.ScreeningError("Comeet addressed the email to someone other than the candidate, so it wasn't sent", status=502)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    msg = {**draft, "send": True, "id": None, "context_id": None, "type_id": f"undefined_{ctx}", "files": [],
+           "date": {"start_date": now, "end_date": now}, "participant_users": [], "removed_participant_users": [],
+           "from": who["name"], "user_id": who["id"], "reply_to": recruiter_email.strip().lower()}
+    res = sa._body(app._request("PUT", f"/api/v1/sendmessages/{ctx}?fake_send=true", json_body=[msg]))
+    first = (res[0] if isinstance(res, list) and res else res) or {}
+    owner = first.get("owner") if isinstance(first, dict) else None
+    out.update({"sent": True, "sent_as": _who(owner) if owner else None, "discussion_id": first.get("id") if isinstance(first, dict) else None})
+    return out

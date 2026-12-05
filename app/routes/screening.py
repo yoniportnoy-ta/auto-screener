@@ -502,6 +502,25 @@ def position_text(req_id: int) -> dict[str, Any]:
     return _process_call(pa.requisition_text, req_id)
 
 
+class SchedulingBody(BaseModel):
+    candidate: str = Field(min_length=1)
+    recruiter: Recruiter
+    step: str = ""
+    template: str = ""
+    send: bool = False
+
+
+@router.post("/process/scheduling-invite", dependencies=[Depends(_require_gateway)])
+def process_scheduling_invite(body: SchedulingBody) -> dict[str, Any]:
+    """Preview, or send, Comeet's self-scheduling invite on an interview step."""
+    num = _process_call(pa.numeric_id, body.candidate)
+    res = _process_call(pa.scheduling_invite, num, body.recruiter.email, body.step, body.template, body.send)
+    if body.send:
+        log.info("process: self-scheduling invite on %s step %s (template %s) by %s", num, res.get("step"),
+                 (res.get("template") or {}).get("id"), body.recruiter.email)
+    return res
+
+
 @router.get("/process/files", dependencies=[Depends(_require_gateway)])
 def process_files(candidate: str, file: str = "", text: bool = True) -> dict[str, Any]:
     """The candidate's CV and every other file on their profile, with each file's text (read only)."""
