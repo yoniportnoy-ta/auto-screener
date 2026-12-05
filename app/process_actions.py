@@ -954,6 +954,12 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
                           "note": "Comeet fills in the [bracketed] fields and the link when it sends"}
         out["sent"] = False
         return out
+    import os
+    if os.environ.get("SCHEDULING_SEND_ENABLED", "").lower() not in ("1", "true", "yes") and app is sa.app_client():
+        # Sent by the bot, Comeet signs it "Yoni Admin (Bot)" and the candidate's link opens as expired
+        # (the bot has no Google calendar). Off until it can go out from a Google-connected account.
+        raise sa.ScreeningError("sending self-scheduling invites from RiverTalent is turned off for now: send it from "
+                                "the candidate's page in Comeet (the preview shows what to send)", status=409)
     if not email:
         raise sa.ScreeningError("the candidate has no email in Comeet, so the invite can't be sent", status=400)
     if not assignees:
