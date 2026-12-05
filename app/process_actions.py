@@ -341,22 +341,28 @@ def comeet_user(email: str, app: ComeetAppClient | None = None) -> dict[str, Any
     raise sa.ScreeningError(f"{email} isn't a Comeet user, so the reminder has nobody to notify", status=400)
 
 
-def reminder(num: int, recruiter_email: str, text: str, at: str, tz: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
-    """A Comeet reminder on this lead or candidate for the recruiter at `at`: local wall time in `tz`
-    (IANA name; default the recruiter's Comeet time zone), or ISO 8601 with an offset."""
-    app = _app(app)
+def _future_time(at: str, tz: str, recruiter_email: str, app: ComeetAppClient, what: str) -> datetime:
+    """`at` as an aware datetime: local wall time in `tz` (default the recruiter's Comeet time zone),
+    or ISO 8601 with an offset. Must be in the future."""
     try:
         when = datetime.fromisoformat((at or "").strip().replace("Z", "+00:00"))
     except ValueError:
-        raise sa.ScreeningError("pass the reminder time like 2026-10-22T10:00 (the recruiter's local time)", status=400)
+        raise sa.ScreeningError(f"pass the {what} time like 2026-10-22T10:00 (the recruiter's local time)", status=400)
     if when.tzinfo is None:
         try:
             when = when.replace(tzinfo=ZoneInfo((tz or "").strip() or user_timezone(recruiter_email, app)))
         except (ZoneInfoNotFoundError, ValueError):
             raise sa.ScreeningError(f"unknown time zone \"{tz}\" (use a name like Asia/Jerusalem or America/Toronto)", status=400)
-    when = when.astimezone(timezone.utc)
     if when <= datetime.now(timezone.utc):
-        raise sa.ScreeningError("the reminder time is in the past", status=400)
+        raise sa.ScreeningError(f"the {what} time is in the past", status=400)
+    return when
+
+
+def reminder(num: int, recruiter_email: str, text: str, at: str, tz: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """A Comeet reminder on this lead or candidate for the recruiter at `at`: local wall time in `tz`
+    (IANA name; default the recruiter's Comeet time zone), or ISO 8601 with an offset."""
+    app = _app(app)
+    when = _future_time(at, tz, recruiter_email, app, "reminder").astimezone(timezone.utc)
     who = comeet_user(recruiter_email, app)
     text = (text or "").strip() or "Follow up"
     iso = when.strftime("%Y-%m-%dT%H:%M:%S.") + f"{when.microsecond // 1000:03d}Z"
@@ -910,11 +916,18 @@ def settings_scheduler_email() -> str:
 
 
 def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", template: str = "", send: bool = False,
-                      app: ComeetAppClient | None = None) -> dict[str, Any]:
+                      send_at: str = "", tz: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
     """Preview (send=False) or send Comeet's self-scheduling invite for one interview step. The
     candidate gets an email with a link to pick a time from the step's interviewers' free slots;
-    Comeet books it and sends the interview invite. Sending is an email to the candidate."""
+    Comeet books it and sends the interview invite. Sending is an email to the candidate. With
+    send_at (local time in tz, default the recruiter's zone, or ISO with an offset) Comeet holds the
+    email and sends it then, the same as "Schedule send" in Comeet."""
     app = _app(app)
+    when = None
+    if (send_at or "").strip():
+        when = _future_time(send_at, tz, recruiter_email, app, "send")
+        if when - datetime.now(timezone.utc) > timedelta(days=30):
+            raise sa.ScreeningError("a scheduled send can be at most 30 days ahead", status=400)
     c = _require(num, "candidate", app)
     steps = [s for s in (_get(app, f"/api/v1/candidates/{num}/steps") or []) if isinstance(s, dict) and s.get("id")]
     step = _interview_step(steps, step_name)
@@ -955,6 +968,8 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         "interviewers": assignees, "duration_minutes": step.get("duration_minutes"), "video_room": room,
         "template": tpl, "other_templates": [t for t in templates if t["id"] != tpl["id"]], "warnings": warnings,
         "comeet_url": f"https://app.comeet.co/app/can/{num}"}
+    if when is not None:
+        out["send_at"] = when.strftime("%a %d %b %Y, %H:%M") + f" ({when.tzinfo})"
     if not send:
         t = _get(app, f"/api/v1/msgtemplates/{tpl['id']}?with_position_counts=false") or {}
         var = lambda h: re.sub(r'<input[^>]*value="([^"]*)"[^>]*>', r"[\1]", str(h or ""))  # noqa: E731
@@ -1016,8 +1031,17 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     msg = {**draft, "send": True, "id": None, "context_id": None, "type_id": f"undefined_{ctx}", "files": [],
            "date": {"start_date": now, "end_date": now}, "participant_users": [], "removed_participant_users": [],
            "from": who["name"], "user_id": who["id"], "reply_to": recruiter_email.strip().lower()}
+    if when is not None:
+        # Comeet's "Schedule send": same PUT plus the local send time; it holds the email until then.
+        msg["time_to_send_message"] = when.isoformat(timespec="seconds")
+        msg["copy_time"] = when.strftime("%I:%M %p").lstrip("0").lower()
     res = sa._body(app._request("PUT", f"/api/v1/sendmessages/{ctx}?fake_send=true", json_body=[msg]))
     first = (res[0] if isinstance(res, list) and res else res) or {}
     owner = first.get("owner") if isinstance(first, dict) else None
     out.update({"sent": True, "sent_as": _who(owner) if owner else None, "discussion_id": first.get("id") if isinstance(first, dict) else None})
+    m0 = next((m for m in (first.get("messages") or []) if isinstance(m, dict)), {}) if isinstance(first, dict) else {}
+    if when is not None:
+        out["scheduled"] = not m0.get("time_sent")
+        if m0.get("delay_hours") is not None:
+            out["sends_in_hours"] = round(float(m0["delay_hours"]), 1)
     return out
