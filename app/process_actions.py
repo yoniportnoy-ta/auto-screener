@@ -929,6 +929,11 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
                                 + ", ".join(f"{t['name']} ({t['id']})" for t in templates), status=400)
     email = str(c.get("email") or "").strip()
     warnings = []
+    req_id = (c.get("requisition") or {}).get("id")
+    req = _get(app, f"/api/v1/requisitions/{int(req_id)}") if req_id else {}
+    position_open = not isinstance(req, dict) or req.get("status") in (None, 1)
+    if not position_open:
+        warnings.append("the position isn't open in Comeet, so the candidate's link would open as expired: reopen it first")
     if not email:
         warnings.append("the candidate has no email in Comeet: add one first (comeet_set_email), the invite goes by email")
     if step.get("time_scheduled"):
@@ -962,6 +967,8 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
                                 "the candidate's page in Comeet (the preview shows what to send)", status=409)
     if not email:
         raise sa.ScreeningError("the candidate has no email in Comeet, so the invite can't be sent", status=400)
+    if not position_open:
+        raise sa.ScreeningError("the position isn't open in Comeet, so the link would open as expired: reopen it, then send", status=400)
     if not assignees:
         raise sa.ScreeningError("nobody is assigned to this step, so there are no times to offer", status=400)
     who = comeet_user(recruiter_email, app)
