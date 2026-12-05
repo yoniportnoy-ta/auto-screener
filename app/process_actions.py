@@ -976,6 +976,26 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         raise sa.ScreeningError("the email Comeet prepared has no scheduling link, so it wasn't sent", status=502)
     if not any(str(t.get("email") or "").lower() == email.lower() for t in draft.get("to") or [] if isinstance(t, dict)):
         raise sa.ScreeningError("Comeet addressed the email to someone other than the candidate, so it wasn't sent", status=502)
+    # Comeet fills the sender fields ([Sender Full Name], [Sender Title], [Sender Email]) from whoever
+    # prepares the draft, which is the bot: put the recruiter in its place, and never send a bot signature.
+    users = {int(u["id"]): u for u in (_get(app, "/api/v1/users") or []) if isinstance(u, dict) and u.get("id")}
+    bot, rec = users.get(sa.bot_user_id(app)) or {}, users.get(who["id"]) or {}
+    full = lambda u: (u.get("full_name") or f"{u.get('first_name') or ''} {u.get('last_name') or ''}").strip()  # noqa: E731
+    pairs = [(full(bot), full(rec)), (str(bot.get("email") or ""), str(rec.get("email") or recruiter_email)),
+             (str(bot.get("job_title") or ""), str(rec.get("job_title") or ""))]
+    if (bot.get("first_name") or "") and bot.get("first_name") != rec.get("first_name") \
+            and str(bot.get("first_name")).lower() not in str(c.get("full_name") or "").lower():
+        pairs.append((str(bot["first_name"]), str(rec.get("first_name") or "")))
+    for field in ("subject", "body"):
+        txt = str(draft.get(field) or "")
+        for old_v, new_v in pairs:
+            if old_v:
+                txt = re.sub(r"(?<![\w@.])" + re.escape(old_v) + r"(?![\w@])", new_v, txt)
+        draft[field] = txt
+    leftover = [v for v in (str(bot.get("last_name") or ""), str(bot.get("email") or ""), full(bot)) if v and len(v) > 3
+                and v.lower() in (str(draft.get("subject")) + str(draft.get("body"))).lower()]
+    if leftover:
+        raise sa.ScreeningError("the email Comeet prepared is signed by the bot account, so it wasn't sent", status=502)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     msg = {**draft, "send": True, "id": None, "context_id": None, "type_id": f"undefined_{ctx}", "files": [],
            "date": {"start_date": now, "end_date": now}, "participant_users": [], "removed_participant_users": [],
