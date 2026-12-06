@@ -957,7 +957,7 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     if step.get("time_scheduled"):
         warnings.append(f"this step is already scheduled for {_local(step.get('time_scheduled'))} (Israel time)")
     if step.get("candidate_scheduling_status"):
-        warnings.append("a self-scheduling invite was already sent on this step; sending again replaces the link")
+        warnings.append("a self-scheduling invite was already sent on this step: a second invite's link opens as expired (Comeet sends it without the step), so point the candidate to the first email instead of sending again")
     assignees = [_who(a) for a in (step.get("assigned_to") or []) if isinstance(a, dict)]
     if not assignees:
         warnings.append("nobody is assigned to this step, so the candidate would see no free times")
