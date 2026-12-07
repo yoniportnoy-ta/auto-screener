@@ -423,6 +423,33 @@ def test_feedback_patches_text_fields_only_never_submits():
     assert got["salary_expectations"] == "20k NIS"
 
 
+RANKS = [
+    {"id": 1, "name": "Motivation", "value": -1, "tips": ["a", "b", "c", "d", "e"], "tip4": "d", "parent_type": 1,
+     "scorecard_name": "Default scorecard"},
+    {"id": 2, "name": "Motivation", "value": -1, "tips": [], "parent_type": 2, "scorecard_name": "Junior position 1st video interview"},
+    {"id": 3, "name": "Writing real code", "value": 2, "tips": [], "parent_type": 2, "scorecard_name": "Junior position 1st video interview"}]
+
+
+def test_feedback_scores_patch_the_whole_scorecard_never_recommends():
+    app = FeedbackApp(draft={"interviewrank_set": RANKS})
+    res = pa.feedback(63429397, "dana@riverside.fm", {}, scores={"motivation": 4, "Writing  real code": 5,
+                      "Default scorecard: Motivation": 3}, app=app)
+    (m, p, b), = app.writes()
+    assert m == "PATCH" and p == "/api/v1/interviews/71303438"
+    assert set(b) == {"id", "interviewrank_set", "time_updated"}
+    assert [r["value"] for r in b["interviewrank_set"]] == [3, 4, 5]     # position's card wins a shared name
+    assert [r["id"] for r in b["interviewrank_set"]] == [1, 2, 3]
+    assert {s["name"] for s in res["scores"]} == {"Motivation", "Writing real code"} and res["submitted"] is False
+
+
+def test_feedback_scores_refuse_unknown_criteria_and_out_of_range():
+    for bad in ({"Leadership": 3}, {"Motivation": 6}, {"Motivation": "high"}):
+        app = FeedbackApp(draft={"interviewrank_set": RANKS})
+        with pytest.raises(sa.ScreeningError):
+            pa.feedback(63429397, "dana@riverside.fm", {}, scores=bad, app=app)
+        assert app.writes() == []
+
+
 def test_feedback_refuses_decision_fields():
     for bad in ({"recommendation": "3"}, {"decision_candidate_status": "3"}, {"is_completed": "true"}):
         with pytest.raises(sa.ScreeningError):

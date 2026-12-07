@@ -483,10 +483,11 @@ def process_email(body: EmailBody) -> dict[str, Any]:
 class FeedbackBody(BaseModel):
     candidate: str = Field(min_length=1)
     recruiter: Recruiter
-    fields: dict[str, str]
+    fields: dict[str, str] = {}
     step: str = ""
     interview: str = ""
     replace: bool = False
+    scores: dict[str, int] = {}             # scorecard criterion name -> 1..5 (0 clears)
 
 
 @router.get("/process/feedback", dependencies=[Depends(_require_gateway)])
@@ -536,8 +537,10 @@ def process_files(candidate: str, file: str = "", text: bool = True) -> dict[str
 def process_feedback(body: FeedbackBody) -> dict[str, Any]:
     """Interview feedback text into the recruiter's own draft; never submits, never decides."""
     num = _process_call(pa.numeric_id, body.candidate)
-    res = _process_call(pa.feedback, num, body.recruiter.email, body.fields, body.step, body.interview, body.replace)
-    log.info("process: feedback on %s step %s (%s) by %s", num, res["step"], ",".join(res["fields"]),
+    res = _process_call(pa.feedback, num, body.recruiter.email, body.fields, body.step, body.interview, body.replace,
+                        None, body.scores)
+    log.info("process: feedback on %s step %s (%s) by %s", num, res["step"],
+             ",".join(res["fields"] + [f"{x['name']}={x['value']}" for x in res.get("scores") or []]),
              body.recruiter.email or body.recruiter.name)
     return {"ok": True, "numeric_id": num, **res}
 

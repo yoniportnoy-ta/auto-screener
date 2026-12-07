@@ -571,19 +571,65 @@ def interview_id(ref: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _rank_key(name: str) -> str:
+    return re.sub(r"\s+", " ", str(name or "")).strip().lower()
+
+
+def _scored_ranks(ranks: list[dict], scores: dict[str, Any]) -> tuple[list[dict], list[dict]]:
+    """The draft's scorecard rows with the recruiter's scores applied. A criterion is named as on the
+    scorecard; when the position's own scorecard and Comeet's default share a name (Motivation), the
+    position's wins unless the name is given as "<scorecard>: <criterion>". Values run 1..5, 0 clears."""
+    rows = [dict(r) for r in ranks if isinstance(r, dict) and r.get("id")]
+    if not rows:
+        raise sa.ScreeningError("this feedback has no scorecard in Comeet, so there's nothing to score", status=400)
+    names = sorted({str(r.get("name") or "") for r in rows})
+    done, unknown = [], []
+    for raw, val in scores.items():
+        key = _rank_key(raw)
+        card = ""
+        if ":" in key:
+            card, key = (x.strip() for x in key.split(":", 1))
+        hits = [r for r in rows if _rank_key(r.get("name")) == key
+                and (not card or card in _rank_key(r.get("scorecard_name")))]
+        if len(hits) > 1:
+            own = [r for r in hits if r.get("parent_type") == 2]
+            hits = own if len(own) == 1 else hits
+        if len(hits) != 1:
+            unknown.append(raw)
+            continue
+        try:
+            v = int(val)
+        except (TypeError, ValueError):
+            raise sa.ScreeningError(f"the score for {raw} must be a whole number from 1 to 5", status=400)
+        top = len(hits[0].get("tips") or []) or 5
+        if not 0 <= v <= top:
+            raise sa.ScreeningError(f"the score for {raw} must be from 1 to {top} (0 clears it)", status=400)
+        hits[0]["value"] = v if v else -1
+        done.append({"name": hits[0].get("name"), "scorecard": hits[0].get("scorecard_name"),
+                     "value": v or None, "label": hits[0].get(f"tip{v}") if v else None})
+    if unknown:
+        raise sa.ScreeningError(f"no criterion {', '.join(map(str, unknown))} on this scorecard (or it's on two cards: "
+                                f"write \"<scorecard>: <criterion>\"). Criteria: {', '.join(names)}", status=400)
+    return rows, done
+
+
 def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: str = "",
-             interview: str = "", replace: bool = False, app: ComeetAppClient | None = None) -> dict[str, Any]:
-    """Write the recruiter's interview feedback text into their own unsubmitted draft on a step.
-    Never submits and never sets a recommendation or decision. Text is added after what's there
-    unless `replace`; a draft holding only a placeholder (a dot) is overwritten."""
+             interview: str = "", replace: bool = False, app: ComeetAppClient | None = None,
+             scores: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Write the recruiter's interview feedback text and scorecard scores into their own unsubmitted
+    draft on a step. Never submits and never sets a recommendation or decision. Text is added after
+    what's there unless `replace`; a draft holding only a placeholder (a dot) is overwritten.
+    Scores save the way Comeet's evaluation screen autosaves a click (Yoni's HAR, 2026-12-06):
+    PATCH /api/v1/interviews/{id} {"id", "interviewrank_set": <every row, value 1..5 or -1>, "time_updated"}."""
     app = _app(app)
+    scores = {str(k): v for k, v in (scores or {}).items() if str(k).strip() and v not in (None, "")}
     unknown = sorted(set(fields) - set(FEEDBACK_FIELDS))
     if unknown:
         raise sa.ScreeningError(f"only feedback text can be written ({', '.join(FEEDBACK_FIELDS.values())}); "
                                 f"not {', '.join(unknown)}. Recommendation and decision are set in Comeet by the interviewer", status=400)
     fields = {k: str(v).strip() for k, v in fields.items() if str(v or "").strip()}
-    if not fields:
-        raise sa.ScreeningError("there's no feedback text to write", status=400)
+    if not fields and not scores:
+        raise sa.ScreeningError("there's no feedback text or score to write", status=400)
     _require(num, "candidate", app)
     me = (recruiter_email or "").strip().lower().replace("@riverside.com", "@riverside.fm")
     steps = [s for s in (_get(app, f"/api/v1/candidates/{num}/steps") or []) if isinstance(s, dict)]
@@ -642,7 +688,14 @@ def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: 
         raise sa.ScreeningError(f"you aren't an interviewer on \"{step.get('name')}\", so this feedback isn't yours to write", status=403)
     if d.get("is_completed") or any(a.get("interview_submitted") for a in mine(step)):
         raise sa.ScreeningError(f"your feedback on \"{step.get('name')}\" is already submitted: edit it in Comeet", status=400)
-    written = []
+    written, scored = [], []
+    stamp = lambda: (lambda n: n.strftime("%Y-%m-%dT%H:%M:%S.") + f"{n.microsecond:06d}Z")(datetime.now(timezone.utc))  # noqa: E731
+    if scores:
+        if created or not d.get("interviewrank_set"):
+            d = _get(app, f"/api/v1/interviews/{iid}") or d
+        rows, scored = _scored_ranks(d.get("interviewrank_set") or [], scores)
+        app._request("PATCH", f"/api/v1/interviews/{iid}", json_body={
+            "id": iid, "interviewrank_set": rows, "time_updated": stamp()})
     for key, text in fields.items():
         if key in FEEDBACK_HTML:
             old = str(d.get(key) or "")
@@ -653,7 +706,7 @@ def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: 
         app._request("PATCH", f"/api/v1/interviews/{iid}", json_body={
             "id": iid, key: value, "time_updated": now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond:06d}Z"})
         written.append(FEEDBACK_FIELDS[key])
-    return {"step": step.get("name"), "fields": written, "submitted": False, "draft_created": created,
+    return {"step": step.get("name"), "fields": written, "scores": scored, "submitted": False, "draft_created": created,
             "feedback_url": f"https://app.comeet.co/app/interview/{iid}?view=evaluate"}
 
 
