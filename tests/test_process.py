@@ -543,3 +543,8 @@ def test_rooms_reads_virtual_room_and_interviewers():
                     "url": "https://riverside.fm/studio/podcasting-zH7ER?t=abc",
                     "interviewers": [{"email": "louie@riverside.fm", "name": "Louie Libbert"}]}]
     assert not app.writes()
+
+
+def test_llm_route_needs_the_gateway_token(client):
+    r = client.post("/api/screening/llm", json={"system": "x", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 401

@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     # When empty, rubric synth uses `claude_model` (Haiku). Set to a Sonnet
     # variant via env var to upgrade just the rubric path.
     claude_rubric_model: str = ""
+    # The hiring managers' position-request portal on the RiverTalent gateway asks Claude through
+    # POST /api/screening/llm (gateway token only), so the key stays here. Sonnet: it interviews
+    # a manager and writes a JD, where wording matters more than cost.
+    intake_model: str = "claude-sonnet-5"
 
     # ─── Scoring tuning ──────────────────────────────────────────────────────
     scoring_use_v2: bool = True

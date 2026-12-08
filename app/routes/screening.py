@@ -597,3 +597,45 @@ def process_convert(body: ProcessBody) -> dict[str, Any]:
     log.info("process: lead %s converted to candidate at %s by %s", num, res["step"], body.recruiter.email or body.recruiter.name)
     err = _note(num, body.recruiter, f"Converted from lead to candidate, starting at \"{res['step']}\"." + (f"\n{body.text.strip()}" if body.text.strip() else ""))
     return {"ok": True, "numeric_id": num, **res, "comment_error": err}
+
+
+# ─── Claude for the gateway's position-request portal ───
+# The RiverTalent gateway runs a page where hiring managers describe a new position and get a
+# JD. It holds no Anthropic key: it sends its own prompt here. Model and limits are fixed on
+# this side; the gateway keeps its own per-day spend cap and logs.
+_LLM_PRICE = {"in": 3.0, "out": 15.0, "cache_read": 0.3, "cache_write": 3.75}   # USD per million tokens
+
+
+class LlmMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=60000)
+
+
+class LlmBody(BaseModel):
+    system: str = Field(min_length=1, max_length=60000)
+    messages: list[LlmMessage] = Field(min_length=1, max_length=200)
+    max_tokens: int = Field(default=1500, ge=100, le=6000)
+
+
+@router.post("/llm", dependencies=[Depends(_require_gateway)])
+def llm(body: LlmBody) -> dict[str, Any]:
+    from anthropic import Anthropic, APIError
+    if not settings.anthropic_api_key:
+        raise HTTPException(503, "no Anthropic key on the screener")
+    client = Anthropic(api_key=settings.anthropic_api_key, max_retries=2, timeout=120)
+    try:
+        msg = client.messages.create(
+            model=settings.intake_model, max_tokens=body.max_tokens,
+            system=[{"type": "text", "text": body.system, "cache_control": {"type": "ephemeral"}}],
+            messages=[m.model_dump() for m in body.messages])
+    except APIError as exc:
+        log.warning("llm: Anthropic error %s", type(exc).__name__)
+        raise HTTPException(502, f"Claude didn't answer ({type(exc).__name__}), try again in a minute")
+    u = msg.usage
+    tok = {"in": u.input_tokens or 0, "out": u.output_tokens or 0,
+           "cache_read": getattr(u, "cache_read_input_tokens", 0) or 0,
+           "cache_write": getattr(u, "cache_creation_input_tokens", 0) or 0}
+    usd = sum(tok[k] * _LLM_PRICE[k] for k in tok) / 1_000_000
+    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
+    log.info("llm: %s in=%s out=%s cached=%s usd=%.4f", settings.intake_model, tok["in"], tok["out"], tok["cache_read"], usd)
+    return {"text": text, "stop_reason": msg.stop_reason, "tokens": tok, "usd": round(usd, 5), "model": settings.intake_model}
