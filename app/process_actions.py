@@ -38,6 +38,7 @@ Email (Yoni's "add email" recording, 2026-10-28): PATCH /api/v1/candidates/{num}
 from __future__ import annotations
 
 import html
+import os
 import json
 import logging
 import re
@@ -558,6 +559,10 @@ FEEDBACK_HTML = {"pros": "Pros", "concerns": "Concerns", "further_review": "Furt
                  "notes": "Notes", "private_notes": "Private notes"}
 FEEDBACK_PLAIN = {"salary_expectations": "Salary expectations", "availability": "Availability to start"}
 FEEDBACK_FIELDS = {**FEEDBACK_HTML, **FEEDBACK_PLAIN}
+# Who may write feedback into another interviewer's draft (Comeet's fill_on_behalf; HAR 2026-12-09:
+# the same create + PATCH calls, Comeet records the writer as step.assigned_to[].filled_by).
+ON_BEHALF_ALLOWED = {e.strip().lower() for e in os.environ.get(
+    "FEEDBACK_ON_BEHALF_FOR", "yoni.portnoy@riverside.fm").split(",") if e.strip()}
 EMPTY_DRAFT = re.compile(r"^\s*(<p>\s*(\.|&nbsp;|<br\s*/?>)?\s*</p>\s*)*$")
 
 
@@ -615,7 +620,7 @@ def _scored_ranks(ranks: list[dict], scores: dict[str, Any]) -> tuple[list[dict]
 
 def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: str = "",
              interview: str = "", replace: bool = False, app: ComeetAppClient | None = None,
-             scores: dict[str, Any] | None = None) -> dict[str, Any]:
+             scores: dict[str, Any] | None = None, on_behalf_of: str = "") -> dict[str, Any]:
     """Write the recruiter's interview feedback text and scorecard scores into their own unsubmitted
     draft on a step. Never submits and never sets a recommendation or decision. Text is added after
     what's there unless `replace`; a draft holding only a placeholder (a dot) is overwritten.
@@ -631,7 +636,12 @@ def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: 
     if not fields and not scores:
         raise sa.ScreeningError("there's no feedback text or score to write", status=400)
     _require(num, "candidate", app)
-    me = (recruiter_email or "").strip().lower().replace("@riverside.com", "@riverside.fm")
+    caller = (recruiter_email or "").strip().lower().replace("@riverside.com", "@riverside.fm")
+    me = (on_behalf_of or "").strip().lower().replace("@riverside.com", "@riverside.fm") or caller
+    behalf = me != caller
+    if behalf and caller not in ON_BEHALF_ALLOWED:
+        raise sa.ScreeningError("writing feedback for another interviewer is limited to "
+                                + ", ".join(sorted(ON_BEHALF_ALLOWED)), status=403)
     steps = [s for s in (_get(app, f"/api/v1/candidates/{num}/steps") or []) if isinstance(s, dict)]
     mine = lambda s: [a for a in (s.get("assigned_to") or []) if isinstance(a, dict)
                       and str(a.get("email") or "").lower() == me]
@@ -688,6 +698,13 @@ def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: 
         raise sa.ScreeningError(f"you aren't an interviewer on \"{step.get('name')}\", so this feedback isn't yours to write", status=403)
     if d.get("is_completed") or any(a.get("interview_submitted") for a in mine(step)):
         raise sa.ScreeningError(f"your feedback on \"{step.get('name')}\" is already submitted: edit it in Comeet", status=400)
+    if behalf and not created:
+        taken = [FEEDBACK_FIELDS[k] for k in fields if not replace and k in FEEDBACK_HTML
+                 and not EMPTY_DRAFT.match(str(d.get(k) or ""))]
+        taken += [FEEDBACK_FIELDS[k] for k in fields if not replace and k in FEEDBACK_PLAIN and str(d.get(k) or "").strip()]
+        if taken:
+            raise sa.ScreeningError(f"{me}'s feedback on \"{step.get('name')}\" already has {', '.join(taken)}: "
+                                    "nothing was written (pass replace to overwrite it)", status=409)
     written, scored = [], []
     stamp = lambda: (lambda n: n.strftime("%Y-%m-%dT%H:%M:%S.") + f"{n.microsecond:06d}Z")(datetime.now(timezone.utc))  # noqa: E731
     if scores:
@@ -707,6 +724,7 @@ def feedback(num: int, recruiter_email: str, fields: dict[str, str], step_name: 
             "id": iid, key: value, "time_updated": now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond:06d}Z"})
         written.append(FEEDBACK_FIELDS[key])
     return {"step": step.get("name"), "fields": written, "scores": scored, "submitted": False, "draft_created": created,
+            "interviewer": me, "written_by": caller,
             "feedback_url": f"https://app.comeet.co/app/interview/{iid}?view=evaluate"}
 
 

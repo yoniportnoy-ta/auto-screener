@@ -548,3 +548,17 @@ def test_rooms_reads_virtual_room_and_interviewers():
 def test_llm_route_needs_the_gateway_token(client):
     r = client.post("/api/screening/llm", json={"system": "x", "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 401
+
+
+def test_feedback_on_behalf_only_for_allowed_callers_and_never_over_their_text():
+    with pytest.raises(sa.ScreeningError, match="limited to"):
+        pa.feedback(63429397, "joel@riverside.fm", {"notes": "x"}, on_behalf_of="dana@riverside.fm", app=FeedbackApp())
+    app = FeedbackApp(draft={"interviewrank_set": RANKS})
+    res = pa.feedback(63429397, "yoni.portnoy@riverside.fm", {"notes": "Solid"}, scores={"Writing real code": 4},
+                      on_behalf_of="Dana@riverside.com", app=app)
+    assert res["interviewer"] == "dana@riverside.fm" and res["written_by"] == "yoni.portnoy@riverside.fm"
+    assert res["submitted"] is False and all(m == "PATCH" for m, *_ in app.writes())
+    app = FeedbackApp()
+    with pytest.raises(sa.ScreeningError, match="already has Pros"):
+        pa.feedback(63429397, "yoni.portnoy@riverside.fm", {"pros": "x"}, on_behalf_of="dana@riverside.fm", app=app)
+    assert app.writes() == []
