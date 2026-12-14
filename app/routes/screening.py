@@ -527,6 +527,27 @@ def process_scheduling_invite(body: SchedulingBody) -> dict[str, Any]:
     return res
 
 
+class RejectionEmailBody(BaseModel):
+    candidate: str = Field(min_length=1)
+    recruiter: Recruiter
+    template: str = Field(min_length=1)
+    send: bool = False
+    send_at: str = ""
+    tz: str = ""
+
+
+@router.post("/process/rejection-email", dependencies=[Depends(_require_gateway)])
+def process_rejection_email(body: RejectionEmailBody) -> dict[str, Any]:
+    """Preview, or send (now or scheduled), a rejection email with a chosen template to an already
+    rejected candidate. Never rejects anyone."""
+    num = _process_call(pa.numeric_id, body.candidate)
+    res = _process_call(pa.rejection_email, num, body.recruiter.email, body.template, body.send, body.send_at, body.tz)
+    if body.send:
+        log.info("process: rejection email (template %s) to %s by %s%s", body.template, num, body.recruiter.email,
+                 f", scheduled for {res.get('send_at')}" if body.send_at else "")
+    return res
+
+
 @router.get("/process/files", dependencies=[Depends(_require_gateway)])
 def process_files(candidate: str, file: str = "", text: bool = True) -> dict[str, Any]:
     """The candidate's CV and every other file on their profile, with each file's text (read only)."""

@@ -1116,3 +1116,128 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         if m0.get("delay_hours") is not None:
             out["sends_in_hours"] = round(float(m0["delay_hours"]), 1)
     return out
+
+
+# ─── Rejection email with a chosen template, now or scheduled ────────────────
+# Yoni's recordings (2026-12-14, reject2.har / reject3.har, test candidate 65356689, template 254778):
+#   render  GET  /api/v1/candidates/{num}/sendmessages?forRole=1&for_role=1&templateId={t}&template_id={t}
+#           -> [draft]  (merge fields filled for this candidate; event/template_event come back as the
+#              template's own event, 10 for a general template)
+#   send    POST /api/v1/sendmessages [draft + send: true, event 19, template_event 19, files: [],
+#           missing_email: false, discussion_context without step_id]
+#   later   same POST plus time_to_send_message (local ISO with offset), date {start_date, end_date}
+#           and copy_time ("9:00 am"); is_delayed / delay_hours stay false / 0 and Comeet works out
+#           the delay itself (response messages[-1].delay_hours, time_sent null until it goes).
+#           The "in N days" dropdown sends nothing of its own: it fills the same fields.
+REJECTION_EVENT = 19
+
+
+def _strip_html_shell(body: str) -> str:
+    """The rendered draft is a full HTML page; the recruiter app sends only what's inside it."""
+    body = re.sub(r"(?is)<head\b.*?</head>", "", body or "")
+    return re.sub(r"(?is)</?(html|body|meta)\b[^>]*>", "", body)
+
+
+def rejection_email(num: int, recruiter_email: str, template: str, send: bool = False, send_at: str = "",
+                    tz: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """Preview (send=False) or send a rejection email to an already rejected candidate with a chosen
+    Comeet template, now or at send_at (local time in tz, default the recruiter's zone, or ISO with
+    an offset). Never rejects anyone and never touches the process: the candidate must already be
+    rejected. Sent from the candidate-facing account, with the recruiter as reply-to."""
+    app = _app(app)
+    when = None
+    if (send_at or "").strip():
+        when = _future_time(send_at, tz, recruiter_email, app, "send")
+        if when - datetime.now(timezone.utc) > timedelta(days=30):
+            raise sa.ScreeningError("a scheduled send can be at most 30 days ahead", status=400)
+        local_hour = when.hour + when.minute / 60
+        if local_hour < 8 or local_hour >= 21:
+            raise sa.ScreeningError(f"{when.strftime('%H:%M')} is the middle of the night for the candidate: pick a time "
+                                    "between 08:00 and 21:00", status=400)
+    c = _require(num, "candidate", app)
+    if c.get("status") != sa.REJECTED_STATUS:
+        raise sa.ScreeningError("this candidate isn't rejected in Comeet: reject them first, then send the email", status=409)
+    email = str(c.get("email") or "").strip()
+    tid = str(template or "").strip()
+    if not tid.isdigit():
+        raise sa.ScreeningError("pass the template's Comeet id (the number in its link)", status=400)
+    try:
+        t = _get(app, f"/api/v1/msgtemplates/{int(tid)}?with_position_counts=false") or {}
+    except sa.ComeetAppError:
+        t = {}
+    if not isinstance(t, dict) or not (t.get("id") or t.get("name")):
+        raise sa.ScreeningError(f"no Comeet template {tid} that RiverTalent can see (a personal template is visible "
+                                "only to its owner: make it shared in Comeet first)", status=400)
+    tpl = {"id": int(tid), "name": t.get("name") or "", "subject": t.get("subject") or ""}
+    out: dict[str, Any] = {
+        "numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
+        "position": (c.get("requisition") or {}).get("name"), "template": tpl, "warnings": [],
+        "comeet_url": f"https://app.comeet.co/app/can/{num}"}
+    if not email:
+        out["warnings"].append("the candidate has no email in Comeet, so there's nobody to send it to")
+    if t.get("has_auto_scheduling_link"):
+        out["warnings"].append("this template carries a self-scheduling link, which doesn't belong in a rejection")
+    if when is not None:
+        out["send_at"] = when.strftime("%a %d %b %Y, %H:%M") + f" ({when.tzinfo})"
+    if not send:
+        var = lambda h: re.sub(r'<input[^>]*value="([^"]*)"[^>]*>', r"[\1]", str(h or ""))  # noqa: E731
+        body = re.sub(r'<img[^>]*>', "[image]\n", var(t.get("body")))
+        out["preview"] = {"subject": _text(var(t.get("subject"))) or tpl["subject"], "text": _text(body)[:3000],
+                          "note": "Comeet fills in the [bracketed] fields when it sends"}
+        out["sent"] = False
+        return out
+    if not email:
+        raise sa.ScreeningError("the candidate has no email in Comeet, so the rejection can't be sent", status=400)
+    who = comeet_user(recruiter_email, app)
+    sender = sa.scheduler_client() if app is sa.app_client() else app
+    if sender is None:
+        raise sa.ScreeningError("the candidate-facing Comeet account isn't set up, so emails can't be sent", status=503)
+    users = {int(u["id"]): u for u in (_get(app, "/api/v1/users") or []) if isinstance(u, dict) and u.get("id")}
+    me_email = str(getattr(sender, "email", "") or settings_scheduler_email()).strip().lower()
+    bot = next((u for u in users.values() if str(u.get("email") or "").strip().lower() == me_email), {})
+    full = lambda u: (u.get("full_name") or f"{u.get('first_name') or ''} {u.get('last_name') or ''}").strip()  # noqa: E731
+    if not bot or re.search(r"(?i)\b(bot|admin)\b", full(bot)):
+        raise sa.ScreeningError(f"the account emails are sent from is still named \"{full(bot) or me_email}\" in Comeet, "
+                                "and candidates would see that name: rename it first", status=409)
+    drafts = _get(sender, f"/api/v1/candidates/{num}/sendmessages?forRole=1&for_role=1"
+                          f"&templateId={tpl['id']}&template_id={tpl['id']}")
+    drafts = [d for d in (drafts if isinstance(drafts, list) else [drafts]) if isinstance(d, dict)]
+    mine = [d for d in drafts if any(isinstance(x, dict) and str(x.get("email") or "").lower() == email.lower()
+                                     for x in d.get("to") or [])]
+    if len(mine) != 1:
+        raise sa.ScreeningError("Comeet didn't prepare exactly one email addressed to the candidate, so nothing was sent", status=502)
+    draft = dict(mine[0])
+    # [Sender Full Name] / [Sender Email] come out as the sending account: put the recruiter there.
+    rec = users.get(who["id"]) or {}
+    pairs = [(full(bot), full(rec)), (str(bot.get("email") or ""), str(rec.get("email") or recruiter_email))]
+    for field in ("subject", "body"):
+        txt = str(draft.get(field) or "")
+        for old_v, new_v in pairs:
+            if old_v:
+                txt = re.sub(r"(?<![\w@.])" + re.escape(old_v) + r"(?![\w@])", new_v, txt)
+        draft[field] = txt
+    if str(bot.get("email") or "x@x").lower() in (str(draft.get("subject")) + str(draft.get("body"))).lower():
+        raise sa.ScreeningError("the email Comeet prepared still carries the sending account's address, so it wasn't sent", status=502)
+    ctx = dict(draft.get("discussion_context") or {"type": "candidate", "id": num})
+    ctx.pop("step_id", None)
+    msg = {**draft, "body": _strip_html_shell(str(draft.get("body") or "")), "send": True, "files": [],
+           "missing_email": False, "event": REJECTION_EVENT, "template_event": REJECTION_EVENT,
+           "template_id": tpl["id"], "discussion_context": ctx, "from": "Riverside",
+           "reply_to": recruiter_email.strip().lower(), "is_delayed": False, "delay_hours": 0,
+           "is_delayed_until_business_hours": False}
+    if when is not None:
+        day_end = when.replace(hour=23, minute=59, second=59, microsecond=0).astimezone(timezone.utc)
+        msg["time_to_send_message"] = when.isoformat(timespec="seconds")
+        msg["copy_time"] = when.strftime("%I:%M %p").lstrip("0").lower()
+        msg["date"] = {"start_date": day_end.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                       "end_date": day_end.strftime("%Y-%m-%dT%H:%M:%S.999Z")}
+    res = sa._body(sender._request("POST", "/api/v1/sendmessages", json_body=[msg]))
+    first = (res[0] if isinstance(res, list) and res else res) or {}
+    m0 = next((m for m in reversed(first.get("messages") or []) if isinstance(m, dict)), {}) if isinstance(first, dict) else {}
+    out.update({"sent": True, "subject": draft.get("subject") or "",
+                "discussion_id": first.get("id") if isinstance(first, dict) else None})
+    if when is not None:
+        out["scheduled"] = not m0.get("time_sent")
+        if m0.get("delay_hours") is not None:
+            out["sends_in_hours"] = round(float(m0["delay_hours"]), 1)
+    return out
