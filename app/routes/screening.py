@@ -535,6 +535,23 @@ def process_email(body: EmailBody) -> dict[str, Any]:
     return {"ok": True, "numeric_id": num, **res}
 
 
+class PhoneBody(BaseModel):
+    candidate: str = Field(min_length=1)
+    phone: str = Field(min_length=6)
+    recruiter: Recruiter
+
+
+@router.post("/process/phone", dependencies=[Depends(_require_gateway)])
+def process_phone(body: PhoneBody) -> dict[str, Any]:
+    """Set the mobile phone and record who did it."""
+    num = _process_call(pa.numeric_id, body.candidate)
+    res = _process_call(pa.update_phone, num, body.phone)
+    if res["changed"]:
+        log.info("process: phone on %s changed by %s", num, body.recruiter.email or body.recruiter.name)
+        res["comment_error"] = _note(num, body.recruiter, "Phone updated" + (" (replaced the previous one)." if res["previous"] else "."))
+    return {"ok": True, "numeric_id": num, **res}
+
+
 class FeedbackBody(BaseModel):
     candidate: str = Field(min_length=1)
     recruiter: Recruiter

@@ -851,6 +851,45 @@ def rooms(nums: list[int], app: ComeetAppClient | None = None) -> list[dict[str,
     return out
 
 
+def normalize_phone(phone: str) -> str:
+    """+<country><number>; an Israeli local number (05x...) gets +972. Returns "" when it isn't a phone number."""
+    raw = (phone or "").strip()
+    digits = re.sub(r"\D", "", raw)
+    if raw.startswith("+"):
+        return "+" + digits if 8 <= len(digits) <= 15 else ""
+    if raw.startswith("00") and 10 <= len(digits) <= 17:
+        return "+" + digits[2:]
+    if digits.startswith("0") and len(digits) in (9, 10):
+        return "+972" + digits[1:]
+    if digits.startswith("972") and 11 <= len(digits) <= 12:
+        return "+" + digits
+    return ""
+
+
+KEEP_ON_PHONE = ("first_name", "last_name", "email", "phone", "linkedin_url", "custom_fields")
+
+
+def update_phone(num: int, phone: str, app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """Set a lead's or candidate's mobile phone, then check nothing else changed."""
+    app = _app(app)
+    phone_n = normalize_phone(phone)
+    if not phone_n:
+        raise sa.ScreeningError("that isn't a phone number: give it with the country code, e.g. +972 50 123 4567", status=400)
+    before = _get(app, f"/api/v1/candidates/{num}") or {}
+    if not before.get("id"):
+        raise sa.ScreeningError("no such lead or candidate in Comeet", status=404)
+    old = str(before.get("mobile_phone") or "").strip()
+    if re.sub(r"\D", "", old) == phone_n[1:]:
+        return {"phone": phone_n, "previous": old, "changed": False}
+    app._request("PATCH", f"/api/v1/candidates/{num}", json_body={"mobile_phone": phone_n})
+    after = _get(app, f"/api/v1/candidates/{num}") or {}
+    moved = [k for k in KEEP_ON_PHONE if before.get(k) != after.get(k)]
+    if re.sub(r"\D", "", str(after.get("mobile_phone") or "")) != phone_n[1:] or moved:
+        log.error("phone on %s: saved %r, other fields changed: %s", num, after.get("mobile_phone"), moved)
+        raise sa.ScreeningError("Comeet didn't save the phone cleanly" + (f" (also changed: {', '.join(moved)})" if moved else ""), status=502)
+    return {"phone": phone_n, "previous": old, "changed": True}
+
+
 def update_email(num: int, email: str, app: ComeetAppClient | None = None) -> dict[str, Any]:
     """Set a lead's or candidate's email (Comeet keeps one), then check nothing else changed."""
     app = _app(app)
