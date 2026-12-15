@@ -359,6 +359,31 @@ def process_schedule_interview(body: ScheduleBody) -> dict[str, Any]:
     return res
 
 
+class WorkflowBody(BaseModel):
+    position: str = Field(min_length=1)    # Comeet link (…/app/req/<n>) or the number
+    recruiter: Recruiter
+    action: str = "list"
+    step: str = ""
+    template: str = ""
+    after: str = ""
+    add_interviewers: list[str] = []
+    remove_interviewers: list[str] = []
+    meeting: str = ""
+    duration: int | None = None
+    send: bool = False
+
+
+@router.post("/process/position-workflow", dependencies=[Depends(_require_gateway)])
+def process_position_workflow(body: WorkflowBody) -> dict[str, Any]:
+    """List a position's workflow, or preview / make one change to it."""
+    res = _process_call(pa.position_workflow, body.position, body.recruiter.email, body.action, body.step, body.template,
+                        body.after, body.add_interviewers, body.remove_interviewers, body.meeting, body.duration, body.send)
+    if body.send:
+        log.info("process: workflow %s on position %s (%s) by %s", res.get("change"), res.get("req_id"), res.get("position"),
+                 body.recruiter.email)
+    return res
+
+
 class RejectionEmailBody(BaseModel):
     position_uid: str = Field(min_length=1)
     candidate_uid: str = Field(min_length=1)

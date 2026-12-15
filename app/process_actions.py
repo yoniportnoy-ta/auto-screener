@@ -1293,6 +1293,191 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
     return out
 
 
+# ─── Position workflow: steps, interviewers, meeting (Yoni 2026-12-15) ──────
+# Decoded live in Comeet on test position 485880 (memory comeet-position-workflow-edit):
+#   templates   GET    /api/v1/requisitions/steptemplates  (company step templates: id, name, step_type, method, duration)
+#   add step    POST   /api/v1/requisitions/{req}/steps {"index", "is_editable": true, "is_being_created": true,
+#                      "group_number": <between neighbours, e.g. 3.5>, "step_template_id"}  -> assigned to the session user
+#   edit step   PUT    /api/v1/requisitions/{req}/steps/{id}  FULL step object (name/template, method, duration, group_number)
+#   remove step DELETE /api/v1/requisitions/{req}/steps/{id}  -> 202
+#   interviewer POST   /api/v1/requisitions/{req}/steps/{id}/participants {"user_id"}; DELETE .../participants/{user_id}
+#   method: 1 in person, 2 phone, 3 video
+MEETING_METHODS = {"in person": 1, "in-person": 1, "onsite": 1, "phone": 2, "video": 3}
+METHOD_NAMES = {1: "in person", 2: "phone", 3: "video"}
+WORKFLOW_ACTIONS = ("list", "add_step", "remove_step", "move_step", "set_interviewers", "set_meeting")
+
+
+def req_numeric(position: str) -> int:
+    m = re.search(r"/req/(\d+)", position or "") or re.fullmatch(r"\s*(\d{4,})\s*", position or "")
+    if not m:
+        raise sa.ScreeningError("pass the position's Comeet link (…/app/req/<number>) or its number", status=400)
+    return int(m.group(1))
+
+
+def _req_steps(app: ComeetAppClient, req: int) -> list[dict[str, Any]]:
+    steps = [s for s in (_get(app, f"/api/v1/requisitions/{req}/steps?parent_id={req}") or []) if isinstance(s, dict) and s.get("id")]
+    return sorted(steps, key=lambda s: float(s.get("group_number") or 0))
+
+
+def _step_line(s: dict[str, Any]) -> dict[str, Any]:
+    out = {"name": s.get("name") or "", "type": STEP_TYPE_NAMES.get(s.get("step_type"), "other"),
+           "interviewers": [_who(a) for a in (s.get("assigned_to") or []) if isinstance(a, dict)]}
+    if s.get("step_type") == 2:
+        out.update({"meeting": METHOD_NAMES.get(s.get("method"), str(s.get("method"))), "duration_minutes": s.get("duration_minutes")})
+    return out
+
+
+def _find_step(steps: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    want = (name or "").strip().lower()
+    hit = (next((s for s in steps if str(s.get("name") or "").strip().lower() == want), None)
+           or (next((s for s in steps if want in str(s.get("name") or "").lower()), None) if want else None))
+    if hit is None:
+        raise sa.ScreeningError(f"no step \"{name}\" (steps: {', '.join(str(s.get('name')) for s in steps)})", status=400)
+    return hit
+
+
+def step_templates(app: ComeetAppClient | None = None) -> list[dict[str, Any]]:
+    t = _get(_app(app), "/api/v1/requisitions/steptemplates") or []
+    t = t if isinstance(t, list) else (t.get("results") or [])
+    return [{"id": int(x["id"]), "name": x.get("name") or "", "type": STEP_TYPE_NAMES.get(x.get("step_type"), "other"),
+             "meeting": METHOD_NAMES.get(x.get("method")) if x.get("step_type") == 2 else None,
+             "duration_minutes": x.get("duration_minutes")}
+            for x in t if isinstance(x, dict) and x.get("id") and not x.get("is_archived")]
+
+
+def position_workflow(position: str, recruiter_email: str, action: str = "list", step: str = "", template: str = "",
+                      after: str = "", add_interviewers: list[str] | None = None,
+                      remove_interviewers: list[str] | None = None, meeting: str = "", duration: int | None = None,
+                      send: bool = False, app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """A position's hiring workflow: list it, or preview / make one change. Changes apply to the
+    position's workflow (Comeet's Workflow tab), never to one candidate's own steps."""
+    app = _app(app)
+    action = (action or "list").strip().lower()
+    if action not in WORKFLOW_ACTIONS:
+        raise sa.ScreeningError("action is list, add_step, remove_step, move_step, set_interviewers or set_meeting", status=400)
+    req = req_numeric(position)
+    r = _get(app, f"/api/v1/requisitions/{req}") or {}
+    if not isinstance(r, dict) or not r.get("id"):
+        raise sa.ScreeningError("no such position in Comeet", status=404)
+    steps = _req_steps(app, req)
+    out: dict[str, Any] = {"position": r.get("name") or "", "req_id": req, "open": r.get("status") in (None, 1),
+                           "comeet_url": f"https://app.comeet.co/app/req/{req}", "action": action,
+                           "steps": [_step_line(s) for s in steps]}
+    if action == "list":
+        return out
+    warnings: list[str] = []
+    users = {str(u.get("email") or "").strip().lower(): u for u in (_get(app, "/api/v1/users") or []) if isinstance(u, dict) and u.get("email")}
+
+    def user(e: str) -> dict[str, Any]:
+        u = users.get((e or "").strip().lower().replace("@riverside.com", "@riverside.fm"))
+        if not u:
+            raise sa.ScreeningError(f"{e} isn't a Comeet user", status=400)
+        return u
+    plan: list[tuple[str, str, Any]] = []      # (method, path, body)
+    change = ""
+    if action == "add_step":
+        tpls = step_templates(app)
+        want = (template or step or "").strip().lower()
+        if not want:
+            raise sa.ScreeningError("pass template, the step to add (e.g. Interview / Technical, Assignment, Phone screen / Manager)", status=400)
+        tpl = (next((t for t in tpls if t["name"].lower() == want), None)
+               or next((t for t in tpls if want in t["name"].lower()), None))
+        if tpl is None:
+            raise sa.ScreeningError(f"no step template \"{template or step}\"; templates: " + ", ".join(t["name"] for t in tpls), status=400)
+        if any(str(s.get("name") or "").lower() == tpl["name"].lower() for s in steps):
+            raise sa.ScreeningError(f"the position already has \"{tpl['name']}\": Comeet allows each template once (pick another, e.g. Interview / Technical II)", status=409)
+        if after.strip():
+            prev = _find_step(steps, after)
+            i = steps.index(prev)
+            lo = float(prev.get("group_number") or 0)
+            hi = float(steps[i + 1].get("group_number") or lo + 1) if i + 1 < len(steps) else lo + 1
+            index = i + 1
+        else:      # before an Offer step if there is one, else at the end
+            off = next((k for k, s in enumerate(steps) if s.get("step_type") == 8), len(steps))
+            lo = float(steps[off - 1].get("group_number") or 0) if off > 0 else 0.0
+            hi = float(steps[off].get("group_number")) if off < len(steps) else lo + 1
+            index = off
+        gn = round((lo + hi) / 2, 4)
+        out["adding"] = tpl
+        change = f"add {tpl['name']} as step {index + 1}"
+        plan.append(("POST", f"/api/v1/requisitions/{req}/steps",
+                     {"index": index, "is_editable": True, "is_being_created": True, "group_number": gn, "step_template_id": tpl["id"]}))
+    else:
+        s = _find_step(steps, step)
+        sid = int(s["id"])
+        out["step"] = s.get("name")
+        if action == "remove_step":
+            if s.get("step_type") == 8:
+                warnings.append("this is the Offer step")
+            change = f"remove {s.get('name')}"
+            plan.append(("DELETE", f"/api/v1/requisitions/{req}/steps/{sid}", None))
+        elif action == "move_step":
+            rest = [x for x in steps if int(x["id"]) != sid]
+            if (after or "").strip().lower() in ("", "start", "first", "beginning"):
+                gn = float(rest[0].get("group_number") or 1) - 1 if rest else 1.0
+                change = f"move {s.get('name')} to the start"
+            else:
+                prev = _find_step(rest, after)
+                i = rest.index(prev)
+                lo = float(prev.get("group_number") or 0)
+                hi = float(rest[i + 1].get("group_number") or lo + 1) if i + 1 < len(rest) else lo + 1
+                gn = round((lo + hi) / 2, 4)
+                change = f"move {s.get('name')} after {prev.get('name')}"
+            plan.append(("PUT", f"/api/v1/requisitions/{req}/steps/{sid}", {**s, "group_number": gn}))
+        elif action == "set_interviewers":
+            have = {int(a.get("id") or 0) for a in (s.get("assigned_to") or []) if isinstance(a, dict)}
+            adds = [user(e) for e in add_interviewers or []]
+            rems = [user(e) for e in remove_interviewers or []]
+            adds = [u for u in adds if int(u["id"]) not in have]
+            rems = [u for u in rems if int(u["id"]) in have]
+            if not adds and not rems:
+                raise sa.ScreeningError("nothing to change: pass add_interviewers or remove_interviewers (work emails)", status=400)
+            if rems and len(have) - len(rems) + len(adds) < 1:
+                raise sa.ScreeningError("that would leave the step with no interviewer: add someone in the same change", status=400)
+            for u in adds:
+                plan.append(("POST", f"/api/v1/requisitions/{req}/steps/{sid}/participants", {"user_id": int(u["id"])}))
+            for u in rems:
+                plan.append(("DELETE", f"/api/v1/requisitions/{req}/steps/{sid}/participants/{int(u['id'])}", None))
+            change = "; ".join(([f"add {', '.join(_who(u) for u in adds)}"] if adds else [])
+                               + ([f"remove {', '.join(_who(u) for u in rems)}"] if rems else [])) + f" on {s.get('name')}"
+            warnings.append("only candidates who reach this step from now on get the new interviewers; anyone already in "
+                            "the process keeps their own (change those in the candidate's workflow)")
+        elif action == "set_meeting":
+            if s.get("step_type") != 2:
+                raise sa.ScreeningError(f"\"{s.get('name')}\" isn't an interview step", status=400)
+            body = dict(s)
+            parts = []
+            if (meeting or "").strip():
+                m = MEETING_METHODS.get(meeting.strip().lower())
+                if not m:
+                    raise sa.ScreeningError("meeting is video, phone or in person", status=400)
+                body["method"] = m
+                parts.append(METHOD_NAMES[m])
+            if duration:
+                if not 5 <= int(duration) <= 480:
+                    raise sa.ScreeningError("duration is minutes, between 5 and 480", status=400)
+                body["duration_minutes"] = int(duration)
+                parts.append(f"{int(duration)} min")
+            if not parts:
+                raise sa.ScreeningError("pass meeting (video, phone, in person) and/or duration", status=400)
+            change = f"{s.get('name')}: " + ", ".join(parts)
+            plan.append(("PUT", f"/api/v1/requisitions/{req}/steps/{sid}", body))
+    out.update({"change": change, "warnings": warnings})
+    if action in ("add_step", "remove_step", "move_step"):
+        out["warnings"].append("candidates already in this position keep their own steps; the change applies to new ones")
+    if not send:
+        out["sent"] = False
+        return out
+    for method, path, body in plan:
+        if body is None:
+            app._request(method, path)
+        else:
+            app._request(method, path, json_body=body)
+    out["sent"] = True
+    out["steps"] = [_step_line(x) for x in _req_steps(app, req)]
+    return out
+
+
 # ─── Rejection email with a chosen template, now or scheduled ────────────────
 # Yoni's recordings (2026-12-14, reject2.har / reject3.har, test candidate 65356689, template 254778):
 #   render  GET  /api/v1/candidates/{num}/sendmessages?forRole=1&for_role=1&templateId={t}&template_id={t}
