@@ -484,8 +484,9 @@ def availability(num: int, step_name: str = "", days: int = 7, duration: int | N
         sch = dict(a.get("scheduling") or {})
         person_tz = a.get("timezone") or ISRAEL
         hours = a.get("working_hours") or default_hours(person_tz)
-        if sch.get("is_failed") and reader and a.get("email"):
-            # Comeet's availability call can't read this calendar; read it like the scheduling screen does.
+        if (sch.get("is_failed") or not sch.get("availability")) and reader and a.get("email"):
+            # Comeet's availability call can't read this calendar, or (seen 2026-12-15 for Yoni, whose
+            # calendar had free hours) answers with no slots and no error: read it like the scheduling screen does.
             try:
                 busy = busy_blocks(a["email"], now, now + timedelta(days=days + 1), reader, person_tz)
                 sch = {"availability": free_slots(hours, a.get("minimum_scheduling_notice_hours") or 0,
