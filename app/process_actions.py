@@ -1037,12 +1037,13 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     room = (step.get("virtual_room") or {}).get("url") if isinstance(step.get("virtual_room"), dict) else None
     link = (video_link or "").strip()
     if link:
-        if not re.fullmatch(r"https://[^\s<>\"']{4,500}", link):
-            raise sa.ScreeningError("video_link must be a full https:// link (e.g. https://riverside.fm/studio/<room>)", status=400)
-        room = link      # set on the step with the invite: Comeet puts the step's link on the booking the candidate makes
-    elif step.get("method") == 3 and not room:
-        warnings.append("video interview with no meeting link on this step: pass video_link (the interviewer's studio link) "
-                        "so the booking carries it")
+        # Verified 2026-12-15: Comeet keeps a meeting link only on a BOOKED step; set on an unbooked step it's dropped.
+        raise sa.ScreeningError("a self-scheduling invite can't carry a studio link: Comeet keeps a link only on a booked "
+                                "interview. Send the invite without video_link, then once the candidate has picked a time, "
+                                "add the link with comeet_schedule_interview action link", status=400)
+    if step.get("method") == 3 and not room:
+        warnings.append("video interview with no meeting link: once the candidate picks a time, add the interviewer's "
+                        "studio link to the booking (comeet_schedule_interview action link)")
     out: dict[str, Any] = {
         "numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
         "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
@@ -1081,10 +1082,8 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
                                 "and candidates would see that name: rename it (e.g. Riverside Talent Team) first", status=409)
     app = sender
     sid = int(step["id"])
-    step_body = {**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD}
-    if link:
-        step_body["virtual_room"] = {"tool": 2, "url": link}     # Comeet's "Use custom link"
-    app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}", json_body=step_body)
+    app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}",
+                 json_body={**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD})
     try:
         ctx = int(json.loads(getattr(app, "last_headers", {}).get("mail-action") or "{}").get("context"))
     except (ValueError, TypeError):
@@ -1140,7 +1139,7 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
 #   cancel           same PUT, time_scheduled null, user_action 1 -> draft event 11 + ics type 3
 # Interviewers' calendar invites come from Comeet's own scheduler (scheduler@careers.riverside.com) on the PUT.
 # The candidate's email (with the calendar invite) is the draft, sent like the self-scheduling invite.
-SCHEDULE_ACTIONS = ("book", "reschedule", "cancel")
+SCHEDULE_ACTIONS = ("book", "reschedule", "cancel", "link")
 MEETING_METHODS = {"in person": 1, "in-person": 1, "onsite": 1, "phone": 2, "video": 3}
 METHOD_NAMES = {1: "in person", 2: "phone", 3: "video"}
 
@@ -1188,7 +1187,7 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
     app = _app(app)
     action = (action or "").strip().lower()
     if action not in SCHEDULE_ACTIONS:
-        raise sa.ScreeningError("action is book, reschedule or cancel", status=400)
+        raise sa.ScreeningError("action is book, reschedule, cancel or link", status=400)
     c = _require(num, "candidate", app)
     view_tz = (tz or "").strip() or user_timezone(recruiter_email, app)
     steps = [s for s in (_get(app, f"/api/v1/candidates/{num}/steps") or []) if isinstance(s, dict) and s.get("id")]
@@ -1207,7 +1206,11 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
     warnings: list[str] = []
     when = None
     minutes = int(duration or step.get("duration_minutes") or 60)
-    if action != "cancel":
+    if action == "link":
+        if not (video_link or "").strip():
+            raise sa.ScreeningError("pass video_link, the meeting link to add to the booked interview", status=400)
+        when = datetime.fromisoformat(str(step["time_scheduled"]).replace("Z", "+00:00"))
+    elif action != "cancel":
         if not (start or "").strip():
             raise sa.ScreeningError("pass start, the interview time in the recruiter's local time (e.g. 2026-12-17T11:00)", status=400)
         when = _future_time(start, view_tz, recruiter_email, app, "interview")
@@ -1250,12 +1253,14 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
                            "action": action, "interviewers": names, "adding": [_who(u) for u in to_add],
                            "booked_now": _local(step.get("time_scheduled"), view_tz),
                            "times_in": view_tz, "comeet_url": f"https://app.comeet.co/app/can/{num}"}
-    if when is not None:
+    if when is not None and action == "link":
+        out["new_time"] = when.astimezone(_zone(view_tz)).strftime("%a %d %b %Y %H:%M") + f", {minutes} min (unchanged)"
+    elif when is not None:
         out["new_time"] = when.astimezone(_zone(view_tz)).strftime("%a %d %b %Y %H:%M") + f", {minutes} min"
         # Is everyone free then? Read the same way as comeet_availability (existing interviewers only).
         days = max(1, min(14, (when.date() - datetime.now(timezone.utc).date()).days + 2))
         busy = []
-        if days <= 14 and current:
+        if days <= 14 and current and action != "link":   # a link change keeps the slot they already hold
             try:
                 av = availability(num, str(step.get("name") or ""), days, minutes, app, recruiter_email)
                 day = when.astimezone(_zone(view_tz)).strftime("%a %d %b")

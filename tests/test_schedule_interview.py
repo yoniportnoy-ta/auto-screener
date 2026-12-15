@@ -111,3 +111,13 @@ def test_video_link_goes_on_the_booking_as_a_custom_link():
     put = next(c for c in writes(app) if c[0] == "PUT")
     assert put[2]["virtual_room"] == {"tool": 2, "url": "https://riverside.fm/studio/claude-test"}
     assert out["video_link"] == "https://riverside.fm/studio/claude-test"
+
+
+def test_link_keeps_the_time_and_adds_the_room():
+    booked = SOON.strftime("%Y-%m-%dT%H:%M:%SZ")
+    app = FakeApp(booked=booked)
+    pa.schedule_interview(65403124, "yoni.portnoy@riverside.fm", "link", "", video_link="https://riverside.fm/studio/x",
+                          email_candidate=False, send=True, app=app)
+    put = next(c for c in writes(app) if c[0] == "PUT")
+    assert put[2]["time_scheduled"] == SOON.strftime("%Y-%m-%dT%H:%M:%S.000Z") and put[2]["user_action"] == 1
+    assert put[2]["virtual_room"] == {"tool": 2, "url": "https://riverside.fm/studio/x"}
