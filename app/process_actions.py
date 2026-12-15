@@ -1130,6 +1130,8 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
 # Interviewers' calendar invites come from Comeet's own scheduler (scheduler@careers.riverside.com) on the PUT.
 # The candidate's email (with the calendar invite) is the draft, sent like the self-scheduling invite.
 SCHEDULE_ACTIONS = ("book", "reschedule", "cancel")
+MEETING_METHODS = {"in person": 1, "in-person": 1, "onsite": 1, "phone": 2, "video": 3}
+METHOD_NAMES = {1: "in person", 2: "phone", 3: "video"}
 
 
 def _send_step_draft(app: ComeetAppClient, num: int, recruiter_email: str, cand_email: str,
@@ -1167,7 +1169,7 @@ def _send_step_draft(app: ComeetAppClient, num: int, recruiter_email: str, cand_
 def schedule_interview(num: int, recruiter_email: str, action: str, step_name: str = "", start: str = "",
                        duration: int | None = None, tz: str = "", add_interviewers: list[str] | None = None,
                        email_candidate: bool = True, ignore_busy: bool = False, send: bool = False,
-                       app: ComeetAppClient | None = None) -> dict[str, Any]:
+                       video_link: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
     """Book an interview step at a set time, move it, or cancel it, the way Comeet's "Select a time"
     does: the interviewers get calendar invites from Comeet's scheduler and the candidate gets Comeet's
     email with a calendar invite (unless email_candidate is False). send=False previews only: it
@@ -1224,8 +1226,16 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
     names = [_who(a) for a in current] + [_who(u) for u in to_add]
     if action != "cancel" and not names:
         raise sa.ScreeningError("nobody is assigned to this step: pass add_interviewers", status=400)
+    link = (video_link or "").strip()
+    if link and not re.fullmatch(r"https://[^\s<>\"']{4,500}", link):
+        raise sa.ScreeningError("video_link must be a full https:// link (e.g. https://riverside.fm/studio/<room>)", status=400)
+    room = step.get("virtual_room") if isinstance(step.get("virtual_room"), dict) else {}
+    out_link = link or (room.get("url") if room else None)
+    if action != "cancel" and step.get("method") == 3 and not out_link:
+        warnings.append("video interview with no meeting link: pass video_link (the interviewer's studio link)")
     out: dict[str, Any] = {"numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
                            "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
+                           "meeting": METHOD_NAMES.get(step.get("method")), "video_link": out_link,
                            "action": action, "interviewers": names, "adding": [_who(u) for u in to_add],
                            "booked_now": _local(step.get("time_scheduled"), view_tz),
                            "times_in": view_tz, "comeet_url": f"https://app.comeet.co/app/can/{num}"}
@@ -1283,6 +1293,8 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
     if to_add:   # re-read: the step now lists every interviewer
         step = next((s for s in (_get(sender, f"/api/v1/candidates/{num}/steps") or [])
                      if isinstance(s, dict) and int(s.get("id") or 0) == sid), step)
+    if link:
+        step = {**step, "virtual_room": {"tool": 2, "url": link}}   # Comeet's "Use custom link"
     body = {**step, "duration_minutes": minutes, "user_action": 0 if action == "book" else 1,
             "time_scheduled": when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z") if when else None}
     sender.last_headers = {}
@@ -1302,8 +1314,6 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
 #   remove step DELETE /api/v1/requisitions/{req}/steps/{id}  -> 202
 #   interviewer POST   /api/v1/requisitions/{req}/steps/{id}/participants {"user_id"}; DELETE .../participants/{user_id}
 #   method: 1 in person, 2 phone, 3 video
-MEETING_METHODS = {"in person": 1, "in-person": 1, "onsite": 1, "phone": 2, "video": 3}
-METHOD_NAMES = {1: "in person", 2: "phone", 3: "video"}
 WORKFLOW_ACTIONS = ("list", "add_step", "remove_step", "move_step", "set_interviewers", "set_meeting")
 
 
@@ -1323,7 +1333,8 @@ def _step_line(s: dict[str, Any]) -> dict[str, Any]:
     out = {"name": s.get("name") or "", "type": STEP_TYPE_NAMES.get(s.get("step_type"), "other"),
            "interviewers": [_who(a) for a in (s.get("assigned_to") or []) if isinstance(a, dict)]}
     if s.get("step_type") == 2:
-        out.update({"meeting": METHOD_NAMES.get(s.get("method"), str(s.get("method"))), "duration_minutes": s.get("duration_minutes")})
+        out.update({"meeting": METHOD_NAMES.get(s.get("method"), str(s.get("method"))), "duration_minutes": s.get("duration_minutes"),
+                    "meeting_link": {0: "none", 1: "zoom", 2: "custom link per booking"}.get(s.get("online_room"), str(s.get("online_room")))})
     return out
 
 
@@ -1348,7 +1359,7 @@ def step_templates(app: ComeetAppClient | None = None) -> list[dict[str, Any]]:
 def position_workflow(position: str, recruiter_email: str, action: str = "list", step: str = "", template: str = "",
                       after: str = "", add_interviewers: list[str] | None = None,
                       remove_interviewers: list[str] | None = None, meeting: str = "", duration: int | None = None,
-                      send: bool = False, app: ComeetAppClient | None = None) -> dict[str, Any]:
+                      send: bool = False, link: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
     """A position's hiring workflow: list it, or preview / make one change. Changes apply to the
     position's workflow (Comeet's Workflow tab), never to one candidate's own steps."""
     app = _app(app)
@@ -1462,13 +1473,20 @@ def position_workflow(position: str, recruiter_email: str, action: str = "list",
                     raise sa.ScreeningError("duration is minutes, between 5 and 480", status=400)
                 body["duration_minutes"] = int(duration)
                 parts.append(f"{int(duration)} min")
+            if (link or "").strip():
+                lk = link.strip().lower()
+                if lk not in ("custom", "none"):
+                    raise sa.ScreeningError("link is custom (each booking carries its own link, e.g. the interviewer's studio) or none", status=400)
+                body["online_room"] = 2 if lk == "custom" else 0
+                parts.append("meeting link: " + ("custom link per booking" if lk == "custom" else "none"))
             if not parts:
-                raise sa.ScreeningError("pass meeting (video, phone, in person) and/or duration", status=400)
+                raise sa.ScreeningError("pass meeting (video, phone, in person), duration and/or link", status=400)
             change = f"{s.get('name')}: " + ", ".join(parts)
             plan.append(("PUT", f"/api/v1/requisitions/{req}/steps/{sid}", body))
     out.update({"change": change, "warnings": warnings})
     if action in ("add_step", "remove_step", "move_step"):
-        out["warnings"].append("candidates already in this position keep their own steps; the change applies to new ones")
+        out["warnings"].append("this changes the workflow for candidates already in the process too (seen 2026-12-15: an added "
+                               "step appeared on an existing candidate), not only new ones")
     if not send:
         out["sent"] = False
         return out

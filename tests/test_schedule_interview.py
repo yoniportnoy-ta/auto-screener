@@ -99,3 +99,15 @@ def test_book_refuses_an_already_booked_step_and_cancel_clears_time():
     put = next(c for c in writes(app) if c[0] == "PUT")
     assert put[2]["time_scheduled"] is None and put[2]["user_action"] == 1
     assert out["candidate_emailed"] is False and not any("sendmessages" in c[1] for c in app.calls)
+
+
+def test_video_link_goes_on_the_booking_as_a_custom_link():
+    app = FakeApp()
+    with pytest.raises(sa.ScreeningError):
+        pa.schedule_interview(65403124, "yoni.portnoy@riverside.fm", "book", "manager", SOON.strftime("%Y-%m-%dT%H:%M"),
+                              video_link="riverside.fm/studio/x", app=app)
+    out = pa.schedule_interview(65403124, "yoni.portnoy@riverside.fm", "book", "manager", SOON.strftime("%Y-%m-%dT%H:%M"),
+                                video_link="https://riverside.fm/studio/claude-test", email_candidate=False, send=True, app=app)
+    put = next(c for c in writes(app) if c[0] == "PUT")
+    assert put[2]["virtual_room"] == {"tool": 2, "url": "https://riverside.fm/studio/claude-test"}
+    assert out["video_link"] == "https://riverside.fm/studio/claude-test"

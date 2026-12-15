@@ -345,6 +345,7 @@ class ScheduleBody(BaseModel):
     email_candidate: bool = True
     ignore_busy: bool = False
     send: bool = False
+    video_link: str = ""
 
 
 @router.post("/process/schedule-interview", dependencies=[Depends(_require_gateway)])
@@ -352,7 +353,8 @@ def process_schedule_interview(body: ScheduleBody) -> dict[str, Any]:
     """Preview, or do, booking / rescheduling / cancelling an interview at a set time."""
     num = _process_call(pa.numeric_id, body.candidate)
     res = _process_call(pa.schedule_interview, num, body.recruiter.email, body.action, body.step, body.start,
-                        body.duration, body.tz, body.add_interviewers, body.email_candidate, body.ignore_busy, body.send)
+                        body.duration, body.tz, body.add_interviewers, body.email_candidate, body.ignore_busy, body.send,
+                        body.video_link)
     if body.send:
         log.info("process: %s interview on %s step %s at %s by %s (candidate emailed: %s)", body.action, num,
                  res.get("step"), res.get("new_time") or "-", body.recruiter.email, res.get("candidate_emailed"))
@@ -371,13 +373,15 @@ class WorkflowBody(BaseModel):
     meeting: str = ""
     duration: int | None = None
     send: bool = False
+    link: str = ""
 
 
 @router.post("/process/position-workflow", dependencies=[Depends(_require_gateway)])
 def process_position_workflow(body: WorkflowBody) -> dict[str, Any]:
     """List a position's workflow, or preview / make one change to it."""
     res = _process_call(pa.position_workflow, body.position, body.recruiter.email, body.action, body.step, body.template,
-                        body.after, body.add_interviewers, body.remove_interviewers, body.meeting, body.duration, body.send)
+                        body.after, body.add_interviewers, body.remove_interviewers, body.meeting, body.duration, body.send,
+                        body.link)
     if body.send:
         log.info("process: workflow %s on position %s (%s) by %s", res.get("change"), res.get("req_id"), res.get("position"),
                  body.recruiter.email)
