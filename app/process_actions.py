@@ -1037,13 +1037,15 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     room = (step.get("virtual_room") or {}).get("url") if isinstance(step.get("virtual_room"), dict) else None
     link = (video_link or "").strip()
     if link:
-        # Verified 2026-12-15: Comeet keeps a meeting link only on a BOOKED step; set on an unbooked step it's dropped.
-        raise sa.ScreeningError("a self-scheduling invite can't carry a studio link: Comeet keeps a link only on a booked "
-                                "interview. Send the invite without video_link, then once the candidate has picked a time, "
-                                "add the link with comeet_schedule_interview action link", status=400)
-    if step.get("method") == 3 and not room:
-        warnings.append("video interview with no meeting link: once the candidate picks a time, add the interviewer's "
-                        "studio link to the booking (comeet_schedule_interview action link)")
+        # Comeet's own "Invite candidate to select a time" sends the link the same way (decoded 2026-12-15):
+        # virtual_room {tool 2, url} + online_room 2 on the step PUT. It isn't shown on the step until the
+        # candidate books, then the booking carries it.
+        if not re.fullmatch(r"https://[^\s<>\"']{4,500}", link):
+            raise sa.ScreeningError("video_link must be a full https:// link (e.g. https://riverside.fm/studio/<room>)", status=400)
+        room = link
+    elif step.get("method") == 3 and not room:
+        warnings.append("video interview with no meeting link: pass video_link (the interviewer's studio link) so the "
+                        "booking the candidate makes carries it")
     out: dict[str, Any] = {
         "numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
         "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
@@ -1082,8 +1084,10 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
                                 "and candidates would see that name: rename it (e.g. Riverside Talent Team) first", status=409)
     app = sender
     sid = int(step["id"])
-    app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}",
-                 json_body={**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD})
+    step_body = {**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD}
+    if link:
+        step_body.update({"virtual_room": {"tool": 2, "url": link}, "online_room": 2})   # "Use custom link"
+    app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}", json_body=step_body)
     try:
         ctx = int(json.loads(getattr(app, "last_headers", {}).get("mail-action") or "{}").get("context"))
     except (ValueError, TypeError):
