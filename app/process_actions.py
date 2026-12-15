@@ -323,6 +323,30 @@ def pass_current_step(num: int, app: ComeetAppClient | None = None) -> dict[str,
     return {"passed": current.get("name"), "now_at": nxt.get("name") if nxt else None}
 
 
+def _steps_to_pass(steps: list[dict[str, Any]], target: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """Open steps before the interview step (Yoni 2026-12-15: an invite for a step the candidate isn't at
+    yet must move them there first). Returns (review/assignment steps to pass, why not when one can't be)."""
+    before = []
+    for s in steps:
+        if s is target or int(s.get("id") or 0) == int(target.get("id") or 0):
+            break
+        if not s.get("is_completed"):
+            before.append(s)
+    blocked = next((s for s in before if not _passable(s)), None)
+    if blocked:
+        return [], (f"the candidate is still at \"{blocked.get('name')}\", which needs its interviewer's summary in Comeet, "
+                    f"so they can't be moved to \"{target.get('name')}\" from here")
+    return before, ""
+
+
+def _pass_steps(num: int, to_pass: list[dict[str, Any]], app: ComeetAppClient) -> list[str]:
+    done = []
+    for s in to_pass:
+        sa.submit_decision(num, int(s["id"]), "pass", None, app)
+        done.append(str(s.get("name") or ""))
+    return done
+
+
 def comment(num: int, recruiter_name: str, text: str, app: ComeetAppClient | None = None) -> None:
     text = (text or "").strip()
     if not text:
@@ -1034,6 +1058,9 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     assignees = [_who(a) for a in (step.get("assigned_to") or []) if isinstance(a, dict)]
     if not assignees:
         warnings.append("nobody is assigned to this step, so the candidate would see no free times")
+    to_pass, cant_move = _steps_to_pass(steps, step)
+    if cant_move:
+        warnings.append(cant_move)
     room = (step.get("virtual_room") or {}).get("url") if isinstance(step.get("virtual_room"), dict) else None
     link = (video_link or "").strip()
     if link:
@@ -1051,6 +1078,7 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
         "interviewers": assignees, "duration_minutes": step.get("duration_minutes"), "video_room": room,
         "template": tpl, "other_templates": [t for t in templates if t["id"] != tpl["id"]], "warnings": warnings,
+        "moves_candidate": {"passes": [x.get("name") for x in to_pass], "to": step.get("name")} if to_pass else None,
         "comeet_url": f"https://app.comeet.co/app/can/{num}"}
     if when is not None:
         out["send_at"] = when.strftime("%a %d %b %Y, %H:%M") + f" ({when.tzinfo})"
@@ -1082,6 +1110,8 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     if not bot or re.search(r"(?i)\b(bot|admin)\b", full(bot)):
         raise sa.ScreeningError(f"the account invites are sent from is still named \"{full(bot) or me_email}\" in Comeet, "
                                 "and candidates would see that name: rename it (e.g. Riverside Talent Team) first", status=409)
+    if to_pass:   # move the candidate to the interview step first (as the internal bot, like comeet_pass_step)
+        out["passed"] = _pass_steps(num, to_pass, app)
     app = sender
     sid = int(step["id"])
     step_body = {**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD}
@@ -1290,6 +1320,13 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
                                                      + str(_local(x.get("time_scheduled"), view_tz) or "") for x in others][:5]
         except (sa.ComeetAppError, ValueError, TypeError):
             pass
+    to_pass = []
+    if action == "book":
+        to_pass, cant_move = _steps_to_pass(steps, step)
+        if cant_move:
+            warnings.append(cant_move)
+        if to_pass:
+            out["moves_candidate"] = {"passes": [x.get("name") for x in to_pass], "to": step.get("name")}
     out["warnings"] = warnings
     out["email_candidate"] = bool(email_candidate and email)
     if not send:
@@ -1306,6 +1343,8 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
     bot = by_email.get(me_email) or {}
     if out["email_candidate"] and (not bot or re.search(r"(?i)\b(bot|admin)\b", _who(bot))):
         raise sa.ScreeningError("the account candidate emails are sent from has a bot name in Comeet", status=409)
+    if to_pass:   # move the candidate to the interview step first (as the internal bot, like comeet_pass_step)
+        out["passed"] = _pass_steps(num, to_pass, app)
     sid = int(step["id"])
     for u in to_add:
         sender._request("POST", f"/api/v1/candidates/{num}/steps/{sid}/assignees?parent_id={num}",

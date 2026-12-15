@@ -121,3 +121,25 @@ def test_link_keeps_the_time_and_adds_the_room():
     put = next(c for c in writes(app) if c[0] == "PUT")
     assert put[2]["time_scheduled"] == SOON.strftime("%Y-%m-%dT%H:%M:%S.000Z") and put[2]["user_action"] == 1
     assert put[2]["virtual_room"] == {"tool": 2, "url": "https://riverside.fm/studio/x"}
+
+
+def test_book_moves_the_candidate_past_review_steps_first(monkeypatch):
+    passed = []
+    monkeypatch.setattr(sa, "submit_decision", lambda num, sid, d, r, app=None: passed.append((sid, d)))
+    app = FakeApp()
+    app.steps[0]["is_completed"] = False          # still at CV (a review step)
+    prev = pa.schedule_interview(65403124, "yoni.portnoy@riverside.fm", "book", "manager", SOON.strftime("%Y-%m-%dT%H:%M"), app=app)
+    assert prev["moves_candidate"] == {"passes": ["CV"], "to": "Interview / Manager"} and not passed
+    out = pa.schedule_interview(65403124, "yoni.portnoy@riverside.fm", "book", "manager", SOON.strftime("%Y-%m-%dT%H:%M"),
+                                email_candidate=False, send=True, app=app)
+    assert passed == [(1, "pass")] and out["passed"] == ["CV"]
+
+
+def test_an_open_interview_before_it_is_never_passed(monkeypatch):
+    passed = []
+    monkeypatch.setattr(sa, "submit_decision", lambda *a, **k: passed.append(a))
+    app = FakeApp()
+    app.steps.insert(1, {"id": 5, "name": "Phone screen", "step_type": 2, "is_completed": False, "assigned_to": []})
+    out = pa.schedule_interview(65403124, "yoni.portnoy@riverside.fm", "book", "manager", SOON.strftime("%Y-%m-%dT%H:%M"),
+                                email_candidate=False, send=True, app=app)
+    assert not passed and not out.get("moves_candidate") and any("Phone screen" in w for w in out["warnings"])
