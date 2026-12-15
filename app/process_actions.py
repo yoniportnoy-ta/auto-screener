@@ -1398,10 +1398,14 @@ def position_workflow(position: str, recruiter_email: str, action: str = "list",
             hi = float(steps[off].get("group_number")) if off < len(steps) else lo + 1
             index = off
         gn = round((lo + hi) / 2, 4)
-        out["adding"] = tpl
-        change = f"add {tpl['name']} as step {index + 1}"
+        # Comeet assigns a new step to whoever creates it (the bot): give it the named interviewers,
+        # else the recruiter who asked, then take the bot off.
+        who_add = [user(e) for e in (add_interviewers or [])] or [user(recruiter_email)]
+        out["adding"] = {**tpl, "interviewers": [_who(u) for u in who_add]}
+        change = f"add {tpl['name']} as step {index + 1}, interviewers {', '.join(_who(u) for u in who_add)}"
         plan.append(("POST", f"/api/v1/requisitions/{req}/steps",
                      {"index": index, "is_editable": True, "is_being_created": True, "group_number": gn, "step_template_id": tpl["id"]}))
+        plan.append(("ASSIGN_NEW", "", [int(u["id"]) for u in who_add]))
     else:
         s = _find_step(steps, step)
         sid = int(s["id"])
@@ -1468,11 +1472,23 @@ def position_workflow(position: str, recruiter_email: str, action: str = "list",
     if not send:
         out["sent"] = False
         return out
+    new_id = None
     for method, path, body in plan:
-        if body is None:
-            app._request(method, path)
-        else:
-            app._request(method, path, json_body=body)
+        if method == "ASSIGN_NEW":
+            if not new_id:
+                warnings.append("the step was added, but Comeet didn't return it, so its interviewers weren't set")
+                continue
+            created = next((x for x in _req_steps(app, req) if int(x["id"]) == new_id), {})
+            have = {int(a.get("id") or 0) for a in (created.get("assigned_to") or []) if isinstance(a, dict)}
+            for uid in body:
+                if uid not in have:
+                    app._request("POST", f"/api/v1/requisitions/{req}/steps/{new_id}/participants", json_body={"user_id": uid})
+            for uid in have - set(body):
+                app._request("DELETE", f"/api/v1/requisitions/{req}/steps/{new_id}/participants/{uid}")
+            continue
+        res = sa._body(app._request(method, path) if body is None else app._request(method, path, json_body=body))
+        if method == "POST" and path.endswith("/steps") and isinstance(res, dict) and res.get("id"):
+            new_id = int(res["id"])
     out["sent"] = True
     out["steps"] = [_step_line(x) for x in _req_steps(app, req)]
     return out

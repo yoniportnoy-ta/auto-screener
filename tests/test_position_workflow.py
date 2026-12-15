@@ -27,6 +27,10 @@ class FakeApp:
         if path == "/api/v1/users":
             return 200, [{"id": 131480, "email": "yoni.portnoy@riverside.fm", "full_name": "Yoni Portnoy"},
                          {"id": 140689, "email": "shilo@riverside.fm", "full_name": "Shilo Magen"}]
+        if method == "POST" and path.endswith("/steps"):
+            self.steps.append({"id": 99, "name": "Interview / Technical", "step_type": 2, "group_number": 4.5,
+                               "assigned_to": [{"id": 160785, "full_name": "Yoni Admin (Bot)"}]})
+            return 200, {"id": 99}
         if method != "GET":
             return 200, {}
         raise AssertionError(f"unexpected {method} {path}")
@@ -41,16 +45,18 @@ def test_list_and_preview_write_nothing():
     out = pa.position_workflow("https://app.comeet.co/app/req/485880", "y@riverside.fm", "list", app=app)
     assert [s["name"] for s in out["steps"]] == ["CV Screen / Recruiter", "Interview / Manager", "Offer"]
     assert out["steps"][1]["meeting"] == "in person"
-    pa.position_workflow("485880", "y@riverside.fm", "add_step", template="technical", after="Interview / Manager", app=app)
+    pa.position_workflow("485880", "yoni.portnoy@riverside.fm", "add_step", template="technical", after="Interview / Manager", app=app)
     assert not writes(app)
 
 
 def test_add_step_goes_between_neighbours_and_before_offer_by_default():
     app = FakeApp()
-    pa.position_workflow("485880", "y@riverside.fm", "add_step", template="Interview / Technical", send=True, app=app)
+    pa.position_workflow("485880", "yoni.portnoy@riverside.fm", "add_step", template="Interview / Technical", send=True, app=app)
     m, path, body = writes(app)[0]
     assert (m, path) == ("POST", "/api/v1/requisitions/485880/steps")
     assert body["step_template_id"] == 71047 and body["group_number"] == 4.5 and body["index"] == 2
+    assert writes(app)[1:] == [("POST", "/api/v1/requisitions/485880/steps/99/participants", {"user_id": 131480}),
+                               ("DELETE", "/api/v1/requisitions/485880/steps/99/participants/160785", None)]
     with pytest.raises(sa.ScreeningError):   # each template once
         pa.position_workflow("485880", "y@riverside.fm", "add_step", template="Interview / Manager", app=app)
 
