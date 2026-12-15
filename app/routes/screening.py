@@ -333,6 +333,32 @@ def decision(body: DecisionBody) -> dict[str, Any]:
     }
 
 
+class ScheduleBody(BaseModel):
+    candidate: str = Field(min_length=1)
+    recruiter: Recruiter
+    action: str = Field(min_length=1)          # book | reschedule | cancel
+    step: str = ""
+    start: str = ""
+    duration: int | None = None
+    tz: str = ""
+    add_interviewers: list[str] = []
+    email_candidate: bool = True
+    ignore_busy: bool = False
+    send: bool = False
+
+
+@router.post("/process/schedule-interview", dependencies=[Depends(_require_gateway)])
+def process_schedule_interview(body: ScheduleBody) -> dict[str, Any]:
+    """Preview, or do, booking / rescheduling / cancelling an interview at a set time."""
+    num = _process_call(pa.numeric_id, body.candidate)
+    res = _process_call(pa.schedule_interview, num, body.recruiter.email, body.action, body.step, body.start,
+                        body.duration, body.tz, body.add_interviewers, body.email_candidate, body.ignore_busy, body.send)
+    if body.send:
+        log.info("process: %s interview on %s step %s at %s by %s (candidate emailed: %s)", body.action, num,
+                 res.get("step"), res.get("new_time") or "-", body.recruiter.email, res.get("candidate_emailed"))
+    return res
+
+
 class RejectionEmailBody(BaseModel):
     position_uid: str = Field(min_length=1)
     candidate_uid: str = Field(min_length=1)

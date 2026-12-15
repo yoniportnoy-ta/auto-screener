@@ -1118,6 +1118,180 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     return out
 
 
+# ─── Book, reschedule or cancel an interview at a set time (Yoni 2026-12-15) ─
+# Decoded live in Comeet on test candidate 65403124 (position 485880), see memory comeet-interview-scheduling:
+#   add interviewer  POST /api/v1/candidates/{num}/steps/{step}/assignees?parent_id={num} {"user_id": id}
+#                    (each panelist gets their own candidate step, linked by cluster_number)
+#   book             PUT  /api/v1/candidates/{num}/steps/{step}?parent_id={num} full step + time_scheduled (UTC),
+#                    duration_minutes, user_action 0 -> mail-action context -> draft event 5 + ics type 1
+#   reschedule       same PUT, new time_scheduled, user_action 1 -> draft event 12 ("Updated: ...") + ics type 2
+#   cancel           same PUT, time_scheduled null, user_action 1 -> draft event 11 + ics type 3
+# Interviewers' calendar invites come from Comeet's own scheduler (scheduler@careers.riverside.com) on the PUT.
+# The candidate's email (with the calendar invite) is the draft, sent like the self-scheduling invite.
+SCHEDULE_ACTIONS = ("book", "reschedule", "cancel")
+
+
+def _send_step_draft(app: ComeetAppClient, num: int, recruiter_email: str, cand_email: str,
+                     users: dict[int, Any], bot: dict[str, Any], who: dict[str, Any]) -> dict[str, Any]:
+    """Send the email Comeet prepared after a step PUT (its context is in the last mail-action header),
+    with the recruiter's name and email in place of the sending account's."""
+    try:
+        ctx = int(json.loads(getattr(app, "last_headers", {}).get("mail-action") or "{}").get("context"))
+    except (ValueError, TypeError):
+        return {"candidate_emailed": False, "why": "Comeet didn't prepare an email for this change"}
+    drafts = _get(app, f"/api/v1/sendmessages/{ctx}?fake_send=true")
+    draft = (drafts[0] if isinstance(drafts, list) and drafts else drafts) or {}
+    if not isinstance(draft, dict) or not draft.get("subject"):
+        return {"candidate_emailed": False, "why": "Comeet's prepared email was empty"}
+    if not any(str(t.get("email") or "").lower() == cand_email.lower() for t in draft.get("to") or [] if isinstance(t, dict)):
+        raise sa.ScreeningError("Comeet addressed the email to someone other than the candidate, so it wasn't sent", status=502)
+    full = lambda u: (u.get("full_name") or f"{u.get('first_name') or ''} {u.get('last_name') or ''}").strip()  # noqa: E731
+    rec = users.get(who["id"]) or {}
+    for field in ("subject", "body"):
+        txt = str(draft.get(field) or "")
+        for old_v, new_v in ((full(bot), full(rec)), (str(bot.get("email") or ""), str(rec.get("email") or recruiter_email))):
+            if old_v:
+                txt = re.sub(r"(?<![\w@.])" + re.escape(old_v) + r"(?![\w@])", new_v, txt)
+        draft[field] = txt
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    msg = {**draft, "send": True, "id": None, "context_id": None, "type_id": f"undefined_{ctx}", "files": [],
+           "date": {"start_date": now, "end_date": now}, "participant_users": [], "removed_participant_users": [],
+           "from": who["name"], "user_id": who["id"], "reply_to": recruiter_email.strip().lower()}
+    res = sa._body(app._request("PUT", f"/api/v1/sendmessages/{ctx}?fake_send=true", json_body=[msg]))
+    first = (res[0] if isinstance(res, list) and res else res) or {}
+    return {"candidate_emailed": True, "email_subject": draft.get("subject"), "email_event": draft.get("event"),
+            "discussion_id": first.get("id") if isinstance(first, dict) else None}
+
+
+def schedule_interview(num: int, recruiter_email: str, action: str, step_name: str = "", start: str = "",
+                       duration: int | None = None, tz: str = "", add_interviewers: list[str] | None = None,
+                       email_candidate: bool = True, ignore_busy: bool = False, send: bool = False,
+                       app: ComeetAppClient | None = None) -> dict[str, Any]:
+    """Book an interview step at a set time, move it, or cancel it, the way Comeet's "Select a time"
+    does: the interviewers get calendar invites from Comeet's scheduler and the candidate gets Comeet's
+    email with a calendar invite (unless email_candidate is False). send=False previews only: it
+    checks the step, the interviewers' calendars at that time and the candidate's other interviews."""
+    app = _app(app)
+    action = (action or "").strip().lower()
+    if action not in SCHEDULE_ACTIONS:
+        raise sa.ScreeningError("action is book, reschedule or cancel", status=400)
+    c = _require(num, "candidate", app)
+    view_tz = (tz or "").strip() or user_timezone(recruiter_email, app)
+    steps = [s for s in (_get(app, f"/api/v1/candidates/{num}/steps") or []) if isinstance(s, dict) and s.get("id")]
+    if action == "book":
+        step = _interview_step(steps, step_name)
+    else:
+        want = (step_name or "").strip().lower()
+        booked = [s for s in steps if s.get("time_scheduled") and not s.get("is_completed")]
+        step = (next((s for s in booked if str(s.get("name") or "").strip().lower() == want), None)
+                or next((s for s in booked if want and want in str(s.get("name") or "").lower()), None)
+                or (booked[0] if not want and len(booked) == 1 else None))
+        if step is None:
+            raise sa.ScreeningError("no booked interview to " + action + (f" called \"{step_name}\"" if want else "")
+                                    + (": booked are " + ", ".join(f"{s.get('name')} ({_local(s.get('time_scheduled'), view_tz)})" for s in booked)
+                                       if booked else ": nothing is booked for this candidate"), status=400)
+    warnings: list[str] = []
+    when = None
+    minutes = int(duration or step.get("duration_minutes") or 60)
+    if action != "cancel":
+        if not (start or "").strip():
+            raise sa.ScreeningError("pass start, the interview time in the recruiter's local time (e.g. 2026-12-17T11:00)", status=400)
+        when = _future_time(start, view_tz, recruiter_email, app, "interview")
+        if not 5 <= minutes <= 480:
+            raise sa.ScreeningError("duration is minutes, between 5 and 480", status=400)
+        if action == "book" and step.get("time_scheduled"):
+            raise sa.ScreeningError(f"\"{step.get('name')}\" is already booked for {_local(step.get('time_scheduled'), view_tz)}: "
+                                    "use reschedule to move it", status=409)
+    email = str(c.get("email") or "").strip()
+    if email_candidate and not email:
+        warnings.append("the candidate has no email in Comeet, so only the interviewers get an invite")
+    req_id = (c.get("requisition") or {}).get("id")
+    req = _get(app, f"/api/v1/requisitions/{int(req_id)}") if req_id else {}
+    if isinstance(req, dict) and req.get("status") not in (None, 1):
+        warnings.append("the position isn't open in Comeet")
+    users = {int(u["id"]): u for u in (_get(app, "/api/v1/users") or []) if isinstance(u, dict) and u.get("id")}
+    by_email = {str(u.get("email") or "").strip().lower(): u for u in users.values()}
+    current = [a for a in (step.get("assigned_to") or []) if isinstance(a, dict)]
+    to_add = []
+    for e in add_interviewers or []:
+        e2 = (e or "").strip().lower().replace("@riverside.com", "@riverside.fm")
+        u = by_email.get(e2)
+        if not u:
+            raise sa.ScreeningError(f"{e} isn't a Comeet user", status=400)
+        if all(int(a.get("id") or 0) != int(u["id"]) for a in current):
+            to_add.append(u)
+    names = [_who(a) for a in current] + [_who(u) for u in to_add]
+    if action != "cancel" and not names:
+        raise sa.ScreeningError("nobody is assigned to this step: pass add_interviewers", status=400)
+    out: dict[str, Any] = {"numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
+                           "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
+                           "action": action, "interviewers": names, "adding": [_who(u) for u in to_add],
+                           "booked_now": _local(step.get("time_scheduled"), view_tz),
+                           "times_in": view_tz, "comeet_url": f"https://app.comeet.co/app/can/{num}"}
+    if when is not None:
+        out["new_time"] = when.astimezone(_zone(view_tz)).strftime("%a %d %b %Y %H:%M") + f", {minutes} min"
+        # Is everyone free then? Read the same way as comeet_availability (existing interviewers only).
+        days = max(1, min(14, (when.date() - datetime.now(timezone.utc).date()).days + 2))
+        busy = []
+        if days <= 14 and current:
+            try:
+                av = availability(num, str(step.get("name") or ""), days, minutes, app, recruiter_email)
+                day = when.astimezone(_zone(view_tz)).strftime("%a %d %b")
+                hm = when.astimezone(_zone(view_tz)).strftime("%H:%M")
+                for p in av.get("interviewers") or []:
+                    if p.get("calendar_problem"):
+                        warnings.append(f"couldn't read {p['name']}'s calendar")
+                    elif hm not in (p.get("slots") or {}).get(day, []):
+                        busy.append(p["name"])
+            except sa.ScreeningError as exc:
+                warnings.append(f"couldn't check calendars: {exc}")
+        if busy:
+            warnings.append("not free then (busy, outside working hours or too soon): " + ", ".join(busy))
+        out["busy"] = busy
+    person = (c.get("person") or {}).get("id") if isinstance(c.get("person"), dict) else c.get("person")
+    if person:
+        try:
+            other = [x for x in (_get(app, f"/api/v1/persons/{int(person)}/interviews/scheduled") or []) if isinstance(x, dict)]
+            mine = {int(s["id"]) for s in steps}
+            others = [x for x in other if int(x.get("id") or x.get("step_id") or 0) not in mine]
+            if others:
+                out["candidate_other_interviews"] = [str(x.get("name") or x.get("step_name") or "interview") + " "
+                                                     + str(_local(x.get("time_scheduled"), view_tz) or "") for x in others][:5]
+        except (sa.ComeetAppError, ValueError, TypeError):
+            pass
+    out["warnings"] = warnings
+    out["email_candidate"] = bool(email_candidate and email)
+    if not send:
+        out["sent"] = False
+        return out
+    if out.get("busy") and not ignore_busy:
+        raise sa.ScreeningError("not everyone is free then (" + ", ".join(out["busy"]) + "): pick another time, "
+                                "or pass ignore_busy if the recruiter confirmed it", status=409)
+    who = comeet_user(recruiter_email, app)
+    sender = sa.scheduler_client() if app is sa.app_client() else app
+    if sender is None:
+        raise sa.ScreeningError("the candidate-facing Comeet account isn't set up", status=503)
+    me_email = str(getattr(sender, "email", "") or settings_scheduler_email()).strip().lower()
+    bot = by_email.get(me_email) or {}
+    if out["email_candidate"] and (not bot or re.search(r"(?i)\b(bot|admin)\b", _who(bot))):
+        raise sa.ScreeningError("the account candidate emails are sent from has a bot name in Comeet", status=409)
+    sid = int(step["id"])
+    for u in to_add:
+        sender._request("POST", f"/api/v1/candidates/{num}/steps/{sid}/assignees?parent_id={num}",
+                        json_body={"user_id": int(u["id"])})
+    if to_add:   # re-read: the step now lists every interviewer
+        step = next((s for s in (_get(sender, f"/api/v1/candidates/{num}/steps") or [])
+                     if isinstance(s, dict) and int(s.get("id") or 0) == sid), step)
+    body = {**step, "duration_minutes": minutes, "user_action": 0 if action == "book" else 1,
+            "time_scheduled": when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z") if when else None}
+    sender.last_headers = {}
+    sender._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}", json_body=body)
+    out["sent"] = True
+    out.update({"candidate_emailed": False} if not out["email_candidate"]
+               else _send_step_draft(sender, num, recruiter_email, email, users, bot, who))
+    return out
+
+
 # ─── Rejection email with a chosen template, now or scheduled ────────────────
 # Yoni's recordings (2026-12-14, reject2.har / reject3.har, test candidate 65356689, template 254778):
 #   render  GET  /api/v1/candidates/{num}/sendmessages?forRole=1&for_role=1&templateId={t}&template_id={t}
