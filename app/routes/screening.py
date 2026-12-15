@@ -567,6 +567,7 @@ class SchedulingBody(BaseModel):
     send: bool = False
     send_at: str = ""
     tz: str = ""
+    video_link: str = ""
 
 
 @router.post("/process/scheduling-invite", dependencies=[Depends(_require_gateway)])
@@ -574,7 +575,7 @@ def process_scheduling_invite(body: SchedulingBody) -> dict[str, Any]:
     """Preview, or send, Comeet's self-scheduling invite on an interview step."""
     num = _process_call(pa.numeric_id, body.candidate)
     res = _process_call(pa.scheduling_invite, num, body.recruiter.email, body.step, body.template, body.send,
-                        body.send_at, body.tz)
+                        body.send_at, body.tz, None, body.video_link)
     if body.send:
         log.info("process: self-scheduling invite on %s step %s (template %s) by %s%s", num, res.get("step"),
                  (res.get("template") or {}).get("id"), body.recruiter.email,

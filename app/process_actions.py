@@ -988,7 +988,8 @@ def settings_scheduler_email() -> str:
 
 
 def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", template: str = "", send: bool = False,
-                      send_at: str = "", tz: str = "", app: ComeetAppClient | None = None) -> dict[str, Any]:
+                      send_at: str = "", tz: str = "", app: ComeetAppClient | None = None,
+                      video_link: str = "") -> dict[str, Any]:
     """Preview (send=False) or send Comeet's self-scheduling invite for one interview step. The
     candidate gets an email with a link to pick a time from the step's interviewers' free slots;
     Comeet books it and sends the interview invite. Sending is an email to the candidate. With
@@ -1034,6 +1035,14 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
     if not assignees:
         warnings.append("nobody is assigned to this step, so the candidate would see no free times")
     room = (step.get("virtual_room") or {}).get("url") if isinstance(step.get("virtual_room"), dict) else None
+    link = (video_link or "").strip()
+    if link:
+        if not re.fullmatch(r"https://[^\s<>\"']{4,500}", link):
+            raise sa.ScreeningError("video_link must be a full https:// link (e.g. https://riverside.fm/studio/<room>)", status=400)
+        room = link      # set on the step with the invite: Comeet puts the step's link on the booking the candidate makes
+    elif step.get("method") == 3 and not room:
+        warnings.append("video interview with no meeting link on this step: pass video_link (the interviewer's studio link) "
+                        "so the booking carries it")
     out: dict[str, Any] = {
         "numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
         "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
@@ -1072,8 +1081,10 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
                                 "and candidates would see that name: rename it (e.g. Riverside Talent Team) first", status=409)
     app = sender
     sid = int(step["id"])
-    app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}",
-                 json_body={**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD})
+    step_body = {**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD}
+    if link:
+        step_body["virtual_room"] = {"tool": 2, "url": link}     # Comeet's "Use custom link"
+    app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}", json_body=step_body)
     try:
         ctx = int(json.loads(getattr(app, "last_headers", {}).get("mail-action") or "{}").get("context"))
     except (ValueError, TypeError):
