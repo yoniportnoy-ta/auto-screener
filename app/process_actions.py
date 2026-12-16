@@ -1116,6 +1116,8 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         "numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
         "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
         "interviewers": assignees, "duration_minutes": step.get("duration_minutes"), "video_room": room,
+        "video_step": step.get("method") == 3,
+        "interviewer_emails": [str(a.get("email") or "").lower() for a in (step.get("assigned_to") or []) if isinstance(a, dict) and a.get("email")],
         "template": tpl, "other_templates": [t for t in templates if t["id"] != tpl["id"]], "warnings": warnings,
         "moves_candidate": {"passes": [x.get("name") for x in to_pass], "to": step.get("name")} if to_pass else None,
         "comeet_url": f"https://app.comeet.co/app/can/{num}"}
@@ -1136,6 +1138,9 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         raise sa.ScreeningError("the position isn't open in Comeet, so the link would open as expired: reopen it, then send", status=400)
     if not assignees:
         raise sa.ScreeningError("nobody is assigned to this step, so there are no times to offer", status=400)
+    if step.get("method") == 3 and not room:
+        raise sa.ScreeningError("this is a video interview and no studio link was given, so the invite wasn't sent: "
+                                "pass video_link (the interviewer's riverside.fm studio) so the booking carries it", status=400)
     who = comeet_user(recruiter_email, app)
     # Invites go out from the candidate-facing account (tlv-interviews, "Riverside Talent Team"): Comeet
     # puts the sending account's own name on the email, and the internal bot keeps its own name.
@@ -1153,6 +1158,15 @@ def scheduling_invite(num: int, recruiter_email: str, step_name: str = "", templ
         out["passed"] = _pass_steps(num, to_pass, app)
     app = sender
     sid = int(step["id"])
+    if link:
+        # Link first (Yoni 2026-12-16: the invite went out and the link came after it): a plain step PUT with
+        # the custom room and no mail event, re-read, then the invite PUT, which carries the room as well.
+        app._request("PUT", f"/api/v1/candidates/{num}/steps/{sid}?parent_id={num}",
+                     json_body={**step, "method": SELF_SCHEDULE_METHOD, "virtual_room": {"tool": 2, "url": link}, "online_room": 2})
+        fresh = next((x for x in (_get(app, f"/api/v1/candidates/{num}/steps") or [])
+                      if isinstance(x, dict) and int(x.get("id") or 0) == sid), None)
+        if isinstance(fresh, dict):
+            step = fresh
     step_body = {**step, "send_mail_by_event": SELF_SCHEDULE_EVENT, "method": SELF_SCHEDULE_METHOD}
     if link:
         step_body.update({"virtual_room": {"tool": 2, "url": link}, "online_room": 2})   # "Use custom link"
@@ -1323,6 +1337,9 @@ def schedule_interview(num: int, recruiter_email: str, action: str, step_name: s
     out: dict[str, Any] = {"numeric_id": num, "candidate": c.get("full_name") or "", "email": email,
                            "position": (c.get("requisition") or {}).get("name"), "step": step.get("name"),
                            "meeting": METHOD_NAMES.get(step.get("method")), "video_link": out_link,
+                           "video_step": step.get("method") == 3,
+                           "interviewer_emails": [str(a.get("email") or "").lower() for a in current if a.get("email")]
+                                                 + [str(u.get("email") or "").lower() for u in to_add if u.get("email")],
                            "action": action, "interviewers": names, "adding": [_who(u) for u in to_add],
                            "booked_now": _local(step.get("time_scheduled"), view_tz),
                            "times_in": view_tz, "comeet_url": f"https://app.comeet.co/app/can/{num}"}
